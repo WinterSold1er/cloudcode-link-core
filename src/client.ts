@@ -1100,6 +1100,20 @@ export function antigravityRequestEnvelope(
 }
 
 /**
+ * Daily endpoints are the pool's routing-preferred host: the production endpoint 429s the whole
+ * model/rate quota while the daily endpoint still answers 200. Treating a daily-class endpoint's
+ * 429 as terminal (and retrying only the first daily candidate after a non-daily 429) avoids
+ * turning one logic request into 3 upstream requests against a quota wall.
+ */
+function isDailyClassEndpoint(endpoint: string): boolean {
+  try {
+    return new URL(endpoint).host.startsWith('daily-cloudcode-pa.googleapis.com')
+  } catch {
+    return false
+  }
+}
+
+/**
  * Execute streamGenerateContent against Google CloudCode PA endpoint with fallback.
  */
 export async function streamGenerateContent(
@@ -1108,19 +1122,27 @@ export async function streamGenerateContent(
   signal?: AbortSignal,
   proxyUrl?: string,
   customEndpoints?: string[],
+  fetchImpl: typeof agyFetch = agyFetch,
 ): Promise<{ response: Response; endpoint: string }> {
   const endpoints = customEndpoints && customEndpoints.length ? customEndpoints : getEndpointCandidatesForModel(request.model)
   const headers = antigravityHeaders(token)
   const body = JSON.stringify(request)
+  const firstDailyIndex = endpoints.findIndex(isDailyClassEndpoint)
 
   let lastResult: { response: Response; endpoint: string } | undefined
   let rateLimitResult: { response: Response; endpoint: string } | undefined
   let lastError: Error | undefined
 
-  for (const endpoint of endpoints) {
+  for (let i = 0; i < endpoints.length; i++) {
     if (signal?.aborted) throw new Error('Request was aborted')
+    const endpoint = endpoints[i]!
+    // A non-daily 429 is followed at most by one retry — the first daily candidate,
+    // preserving the prod→daily self-heal path. Skipping other non-daily endpoints avoids
+    // amplifying one logic request into up to 3 upstream POSTs against a quota wall.
+    if (rateLimitResult && i !== firstDailyIndex) continue
+
     try {
-      const res = await agyFetch(`${endpoint}/v1internal:streamGenerateContent?alt=sse`, {
+      const res = await fetchImpl(`${endpoint}/v1internal:streamGenerateContent?alt=sse`, {
         method: 'POST',
         headers,
         body,
@@ -1136,8 +1158,17 @@ export async function streamGenerateContent(
       if (res.status === 401 || res.status === 403 || res.status === 400) {
         return lastResult
       }
-      if (res.status === 429 && !rateLimitResult) {
-        rateLimitResult = lastResult
+      if (res.status === 429) {
+        // 429 on a daily endpoint is terminal: the whole pool is hitting the quota wall, so
+        // retrying stable/sandbox only amplifies the 429. Return the recorded (first) 429;
+        // if none precedes this one, that 429 is the first and only one.
+        if (isDailyClassEndpoint(endpoint)) {
+          if (!rateLimitResult) return lastResult
+          return rateLimitResult
+        }
+        if (!rateLimitResult) {
+          rateLimitResult = lastResult
+        }
       }
     } catch (err) {
       lastError = err as Error

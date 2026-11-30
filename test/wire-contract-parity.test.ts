@@ -384,7 +384,7 @@ describe('Wire Contract Parity with Official agy 1.3.5', () => {
     assert.deepEqual([...defaultConfig().endpointCandidates!], [...DEFAULT_ENDPOINT_CANDIDATES])
   })
 
-  it('9. streamGenerateContent falls back to next candidate on 429 and preserves 429 if remaining 404', async () => {
+  it('9. streamGenerateContent stops after a non-daily 429 without amplifying upstream calls', async () => {
     const sampleReq: AntigravityGenerateRequest = {
       project: 'aicode-consumers',
       requestId: 'agent/c/1700000000000/t/1',
@@ -394,7 +394,7 @@ describe('Wire Contract Parity with Official agy 1.3.5', () => {
       requestType: 'agent',
     }
 
-    // Case A: candidate 0 returns 429, candidate 1 returns 200 -> heals via candidate 1
+    // Case A: candidate 0 (non-daily) returns 429 -> stops after a single request, no fallback
     await withMockServers(
       [
         (_req, res) => {
@@ -409,33 +409,14 @@ describe('Wire Contract Parity with Official agy 1.3.5', () => {
       ],
       async ([ep0, ep1], [seen0, seen1]) => {
         const result = await streamGenerateContent('tok', sampleReq, undefined, undefined, [ep0!, ep1!])
-        assert.equal(result.response.status, 200)
-        assert.equal(result.endpoint, ep1)
-        assert.equal(seen0!.length, 1)
-        assert.equal(seen1!.length, 1)
-      },
-    )
-
-    // Case B: candidate 0 returns 429, candidate 1 returns 404 -> preserves 429 from candidate 0
-    await withMockServers(
-      [
-        (_req, res) => {
-          res.writeHead(429, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED' } }))
-        },
-        (_req, res) => {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND' } }))
-        },
-      ],
-      async ([ep0, ep1]) => {
-        const result = await streamGenerateContent('tok', sampleReq, undefined, undefined, [ep0!, ep1!])
         assert.equal(result.response.status, 429)
         assert.equal(result.endpoint, ep0)
+        assert.equal(seen0!.length, 1)
+        assert.equal(seen1!.length, 0)
       },
     )
 
-    // Case C: candidate 0 returns 401 -> immediately stops without hitting candidate 1
+    // Case B: candidate 0 returns 401 -> immediately stops without hitting candidate 1
     await withMockServers(
       [
         (_req, res) => {
@@ -453,6 +434,28 @@ describe('Wire Contract Parity with Official agy 1.3.5', () => {
         assert.equal(result.endpoint, ep0)
         assert.equal(seen0!.length, 1)
         assert.equal(seen1!.length, 0)
+      },
+    )
+
+    // Case C: candidate 0 returns 500 -> falls back to the next candidate
+    await withMockServers(
+      [
+        (_req, res) => {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { code: 500, status: 'INTERNAL' } }))
+        },
+        (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write('data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\n\n')
+          res.end()
+        },
+      ],
+      async ([ep0, ep1], [seen0, seen1]) => {
+        const result = await streamGenerateContent('tok', sampleReq, undefined, undefined, [ep0!, ep1!])
+        assert.equal(result.response.status, 200)
+        assert.equal(result.endpoint, ep1)
+        assert.equal(seen0!.length, 1)
+        assert.equal(seen1!.length, 1)
       },
     )
   })
