@@ -40,6 +40,10 @@ export interface AccountModelEntry {
   remainingFraction?: number
   /** ISO-8601 reset timestamp for this model, when upstream reported one. */
   resetTime?: string
+  /** Epoch ms until which this model is rate-limited / in cooldown, when active. */
+  rateLimitedUntil?: number
+  /** False when the model is in active cooldown or its quota is exhausted. */
+  available?: boolean
 }
 
 /** Family-level quota summary copied from `FamilyQuotaInfo`, minus internal-only fields. */
@@ -49,6 +53,10 @@ export interface AccountFamilyQuota {
   resetTime?: string
   weeklyResetTime?: string
   updatedAt?: number
+  /** Epoch ms until which this family is rate-limited / in cooldown, when active. */
+  rateLimitedUntil?: number
+  /** False when the family is in active cooldown or its quota is exhausted. */
+  available?: boolean
 }
 
 /** What this account is known to support inside one family. */
@@ -132,13 +140,17 @@ function familyQuotaSummary(info: FamilyQuotaInfo | undefined): AccountFamilyQuo
 
 /**
  * Normalize one account's recorded model entitlements. Read-only: `account` is never mutated,
- * every returned object is freshly built, and no clock or I/O is touched.
+ * every returned object is freshly built, and no I/O is touched.
  */
 export function describeAccountModels(
   account: ManagedAccount,
   poolBroadcastModels?: readonly string[],
+  now: number = Date.now(),
 ): AccountModelCatalog {
   const quotas = account.quotas ?? {}
+  const cooldowns = account.cooldowns ?? {}
+  const modelCooldowns = account.modelCooldowns ?? {}
+  const modelQuotas = account.modelQuotas ?? {}
   const byFamily = new Map<ModelFamily, Map<string, AccountModelEntry>>()
 
   const bucketFor = (family: ModelFamily): Map<string, AccountModelEntry> => {
@@ -193,12 +205,76 @@ export function describeAccountModels(
   const familyModels: AccountFamilyModels[] = []
   let total = 0
   for (const family of MODEL_FAMILY_ORDER) {
+    const familyCd = cooldowns[family]
+    const familyCooldownUntil =
+      familyCd && typeof familyCd === 'object'
+        ? (() => {
+            const until = finiteNumber(familyCd.cooldownUntil)
+            return until !== undefined && until > now ? until : undefined
+          })()
+        : undefined
+
+    let quota = familyQuotaSummary(quotas[family])
+    if (familyCooldownUntil !== undefined) {
+      quota = {
+        ...(quota ?? {}),
+        remainingFraction: 0,
+        rateLimitedUntil: familyCooldownUntil,
+        available: false,
+      }
+    } else if (quota?.remainingFraction === 0) {
+      quota.available = false
+    }
+
+    const familyExhausted = quota?.remainingFraction === 0
+
     const bucket = byFamily.get(family)
     const models = bucket
-      ? [...bucket.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      ? [...bucket.values()]
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .map((entry) => {
+            const mq = modelQuotas[entry.id]
+            if (mq && typeof mq === 'object') {
+              const mqRemaining = finiteNumber(mq.remainingFraction)
+              if (
+                mqRemaining !== undefined &&
+                (entry.remainingFraction === undefined || mqRemaining < entry.remainingFraction)
+              ) {
+                entry.remainingFraction = mqRemaining
+              }
+              const mqReset = trimmedString(mq.resetTime)
+              if (mqReset !== undefined && (entry.resetTime === undefined || mqRemaining === 0)) {
+                entry.resetTime = mqReset
+              }
+            }
+
+            const modelCd = modelCooldowns[entry.id]
+            const modelCooldownUntil =
+              modelCd && typeof modelCd === 'object'
+                ? (() => {
+                    const until = finiteNumber(modelCd.cooldownUntil)
+                    return until !== undefined && until > now ? until : undefined
+                  })()
+                : undefined
+
+            const effectiveCooldownUntil =
+              familyCooldownUntil !== undefined && modelCooldownUntil !== undefined
+                ? Math.max(familyCooldownUntil, modelCooldownUntil)
+                : (familyCooldownUntil ?? modelCooldownUntil)
+
+            if (effectiveCooldownUntil !== undefined) {
+              entry.remainingFraction = 0
+              entry.rateLimitedUntil = effectiveCooldownUntil
+              entry.available = false
+            } else if (familyExhausted || entry.remainingFraction === 0) {
+              entry.remainingFraction = 0
+              entry.available = false
+            }
+
+            return entry
+          })
       : []
     const described: AccountFamilyModels = { family, known: models.length > 0, models }
-    const quota = familyQuotaSummary(quotas[family])
     if (quota !== undefined) described.quota = quota
     total += models.length
     familyModels.push(described)

@@ -69,29 +69,31 @@ test('2. AGY_ENDPOINTS prioritizes daily endpoint first', () => {
   )
 })
 
-test('3. fetchAvailableModels fallback: 403 on first endpoint continues to second endpoint', async () => {
-  let firstCalled = false
-  let secondCalled = false
+test('3. fetchAvailableModels: 403 stops polling immediately, while 500 falls back to second endpoint', async () => {
+  let firstCalled = 0
+  let secondCalled = 0
+  let firstStatus = 403
 
   const server = createServer((req, res) => {
     const url = req.url ?? ''
     if (url.includes('endpoint1')) {
-      firstCalled = true
-      res.writeHead(403, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: { code: 403, message: 'Forbidden on daily' } }))
-      return
-    }
-    if (url.includes('endpoint2')) {
-      // Fixture-only: the project lookup runs over the same endpoint list, so the host has to
-      // name a project (as the real backend does) for the query RPCs to be sent at all.
-      // `secondCalled` stays reserved for the query RPC, so the 403-fallback assertion below
-      // can still only be satisfied by an actual fallback.
       if (url.includes('loadCodeAssist')) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ cloudaicompanionProject: 'aicode-consumers' }))
         return
       }
-      secondCalled = true
+      firstCalled++
+      res.writeHead(firstStatus, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { code: firstStatus, message: `Status ${firstStatus} on daily` } }))
+      return
+    }
+    if (url.includes('endpoint2')) {
+      if (url.includes('loadCodeAssist')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ cloudaicompanionProject: 'aicode-consumers' }))
+        return
+      }
+      secondCalled++
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ models: { 'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash' } } }))
       return
@@ -113,9 +115,24 @@ test('3. fetchAvailableModels fallback: 403 on first endpoint continues to secon
       `http://127.0.0.1:${port}/endpoint2`,
     ]
 
+    // 403 must NOT fall back to endpoint2 (prevents hitting sandbox/autopush endpoints).
+    firstStatus = 403
+    const forbiddenRes = await quota.fetchAvailableModels('fake-token')
+    assert.equal(firstCalled, 1, 'First endpoint must be attempted once on 403')
+    assert.equal(secondCalled, 0, 'Second endpoint must NOT be attempted after 403')
+    assert.equal(forbiddenRes, null, '403 must return null without falling back')
+    assert.ok(
+      quota.lastEndpointErrors.some((entry) => entry.includes('returned 403')),
+      `lastEndpointErrors must record 403, got ${JSON.stringify(quota.lastEndpointErrors)}`,
+    )
+
+    // 500 still falls back to endpoint2.
+    firstCalled = 0
+    secondCalled = 0
+    firstStatus = 500
     const res = await quota.fetchAvailableModels('fake-token')
-    assert.ok(firstCalled, 'First endpoint must be attempted')
-    assert.ok(secondCalled, 'Second endpoint must be attempted on 403 fallback (not aborted)')
+    assert.equal(firstCalled, 1, 'First endpoint must be attempted on 500')
+    assert.equal(secondCalled, 1, 'Second endpoint must be attempted on 500 fallback')
     assert.ok(res, 'Must return result from second endpoint')
     assert.ok(res?.models?.['gemini-3.8-flash'], 'Result from second endpoint must be parsed')
   } finally {

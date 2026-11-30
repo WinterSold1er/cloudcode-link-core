@@ -350,7 +350,7 @@ test('detectEmailFromAgyLogs extracts user email from agy log files', () => {
   assert.equal(email, 'dev.user@google.com')
 })
 
-test('shouldPollAccount skips restricted accounts in background polling', () => {
+test('shouldPollAccount skips disabled/auth-required accounts but polls cooled-down accounts', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-poll-gate-'))
   const pool = new AccountPoolManager(dir)
   const healthy = pool.createAccountSlot('healthy')
@@ -361,9 +361,21 @@ test('shouldPollAccount skips restricted accounts in background polling', () => 
   // healthy: pollable as-is
   assert.equal(shouldPollAccount(pool.getAccount(healthy.id)!), true)
 
-  // cooling: 429 cooldown active -> skipped until it expires
+  // cooling: active 429 cooldown (cooldownUntil > now) must still be polled so quota stays fresh
   pool.recordFailure(cooling.id, 'google', 'RESOURCE_EXHAUSTED (code 429): quota reached. Resets in 21m25s.')
-  assert.equal(shouldPollAccount(pool.getAccount(cooling.id)!), false)
+  const coolingAcc = pool.getAccount(cooling.id)!
+  assert.ok(coolingAcc.cooldowns.google!.cooldownUntil > Date.now())
+  assert.equal(shouldPollAccount(coolingAcc), true)
+
+  // model-level active cooldown also does not block polling
+  coolingAcc.modelCooldowns = {
+    'gemini-2.5-pro': {
+      cooldownUntil: Date.now() + 60_000,
+      reason: '429 Rate Limit',
+      consecutiveFailures: 1,
+    },
+  }
+  assert.equal(shouldPollAccount(coolingAcc), true)
 
   // quarantined: invalid_grant -> skipped until re-auth
   pool.markAuthRequired(quarantined.id, 'invalid_grant')
@@ -373,11 +385,6 @@ test('shouldPollAccount skips restricted accounts in background polling', () => 
   const dis = pool.getAccount(disabled.id)!
   dis.enabled = false
   assert.equal(shouldPollAccount(dis), false)
-
-  // expired cooldown becomes pollable again
-  const cd = pool.getAccount(cooling.id)!.cooldowns.google!
-  cd.cooldownUntil = Date.now() - 1
-  assert.equal(shouldPollAccount(pool.getAccount(cooling.id)!), true)
 })
 
 test('mergeFallbackFamilyQuota preserves weekly quota while updating 5h fraction and resetTime', () => {
@@ -560,5 +567,131 @@ test('UI_PATHS contains all expected clean SVG paths', async () => {
   assert.ok(UI_PATHS.zap.length > 5)
   assert.ok(UI_PATHS.x.length > 5)
   assert.ok(UI_PATHS.check.length > 5)
+})
+
+test('refreshAccountQuota does not let higher family summary mask lower or zero per-model remainingFraction', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-summary-mask-'))
+  const pool = new AccountPoolManager(dir)
+  const acc = pool.createAccountSlot('mask-test')
+  pool.updateAccountQuotas(acc.id, {}, 'mask@gmail.com')
+
+  const tokenDir = join(acc.dir!, '.gemini', 'antigravity-cli')
+  mkdirSync(tokenDir, { recursive: true })
+  writeFileSync(
+    join(tokenDir, 'antigravity-oauth-token'),
+    JSON.stringify({ access_token: 'ya29.mask', expiry: Date.now() + 3600_000 }),
+    'utf8',
+  )
+
+  class SummaryMaskService extends QuotaService {
+    override async fetchQuotaSummary() {
+      return {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            description: 'Gemini',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8, resetTime: '2026-08-27T12:00:00Z' },
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.6, resetTime: '2026-08-30T12:00:00Z' },
+            ],
+          },
+          {
+            displayName: 'Claude & GPT',
+            description: 'Claude / GPT',
+            buckets: [
+              { bucketId: '3p-5h', window: '5h', remainingFraction: 1.0, resetTime: '2026-08-27T15:00:00Z' },
+            ],
+          },
+        ],
+      } as never
+    }
+    override async fetchAvailableModels() {
+      return {
+        models: {
+          'gemini-2.5-pro': {
+            displayName: 'Gemini 2.5 Pro',
+            quotaInfo: { remainingFraction: 0, resetTime: '2026-08-27T10:30:00Z' },
+          },
+          'gemini-2.5-flash': {
+            displayName: 'Gemini 2.5 Flash',
+            quotaInfo: { remainingFraction: 0.9, resetTime: '2026-08-27T14:00:00Z' },
+          },
+          'claude-sonnet-4-6': {
+            displayName: 'Claude Sonnet 4.6',
+            quotaInfo: { remainingFraction: 0.25, resetTime: '2026-08-27T11:00:00Z' },
+          },
+          'gpt-oss-120b': {
+            displayName: 'GPT OSS 120B',
+            quotaInfo: { remainingFraction: 1.0, resetTime: '2026-08-27T15:00:00Z' },
+          },
+        },
+      } as never
+    }
+  }
+
+  const svc = new SummaryMaskService(pool)
+  await svc.refreshAccountQuota(pool.getAccount(acc.id)!)
+
+  const updated = pool.getAccount(acc.id)!
+  assert.equal(updated.quotas.google?.remainingFraction, 0)
+  assert.equal(updated.quotas.google?.resetTime, '2026-08-27T10:30:00Z')
+  assert.equal(updated.quotas.google?.weeklyFraction, 0.6)
+  assert.equal(updated.quotas.google?.models?.find((m) => m.modelId === 'gemini-2.5-pro')?.remainingFraction, 0)
+  assert.equal(updated.quotas.google?.models?.find((m) => m.modelId === 'gemini-2.5-flash')?.remainingFraction, 0.9)
+
+  assert.equal(updated.quotas.anthropic?.remainingFraction, 0.25)
+  assert.equal(updated.quotas.anthropic?.resetTime, '2026-08-27T11:00:00Z')
+  assert.equal(updated.quotas.anthropic?.models?.find((m) => m.modelId === 'claude-sonnet-4-6')?.remainingFraction, 0.25)
+
+  assert.equal(updated.quotas.openai?.remainingFraction, 1.0)
+})
+
+test('refreshAccountQuota preserves lower family summary when per-model remainingFraction is higher', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-summary-lower-'))
+  const pool = new AccountPoolManager(dir)
+  const acc = pool.createAccountSlot('lower-summary-test')
+  pool.updateAccountQuotas(acc.id, {}, 'lower@gmail.com')
+
+  const tokenDir = join(acc.dir!, '.gemini', 'antigravity-cli')
+  mkdirSync(tokenDir, { recursive: true })
+  writeFileSync(
+    join(tokenDir, 'antigravity-oauth-token'),
+    JSON.stringify({ access_token: 'ya29.lower', expiry: Date.now() + 3600_000 }),
+    'utf8',
+  )
+
+  class LowerSummaryService extends QuotaService {
+    override async fetchQuotaSummary() {
+      return {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            description: 'Gemini',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.3, resetTime: '2026-08-27T12:00:00Z' },
+            ],
+          },
+        ],
+      } as never
+    }
+    override async fetchAvailableModels() {
+      return {
+        models: {
+          'gemini-2.5-flash': {
+            displayName: 'Gemini 2.5 Flash',
+            quotaInfo: { remainingFraction: 0.9, resetTime: '2026-08-27T14:00:00Z' },
+          },
+        },
+      } as never
+    }
+  }
+
+  const svc = new LowerSummaryService(pool)
+  await svc.refreshAccountQuota(pool.getAccount(acc.id)!)
+
+  const updated = pool.getAccount(acc.id)!
+  assert.equal(updated.quotas.google?.remainingFraction, 0.3)
+  assert.equal(updated.quotas.google?.resetTime, '2026-08-27T12:00:00Z')
+  assert.equal(updated.quotas.google?.models?.find((m) => m.modelId === 'gemini-2.5-flash')?.remainingFraction, 0.9)
 })
 

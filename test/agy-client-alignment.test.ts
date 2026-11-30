@@ -229,8 +229,8 @@ describe('generation envelope matches the captured agent flow', () => {
     assert.equal(envelope.labels.cascade_id, cascadeId)
     assert.equal(envelope.labels.root_cascade_id, cascadeId)
     assert.equal(envelope.labels.trajectory_id, trajectoryId)
-    assert.equal(envelope.labels.request_id, `${trajectoryId}-3`)
-    assert.equal(envelope.labels.last_step_index, '3')
+    assert.equal(envelope.labels.request_id, `${trajectoryId}-2`)
+    assert.equal(envelope.labels.last_step_index, '2')
     assert.equal(envelope.labels.used_claude, 'false')
     assert.equal(envelope.labels.used_claude_conservative, 'false')
     assert.equal(envelope.labels.used_non_gemini_model, 'false')
@@ -272,9 +272,9 @@ describe('generation envelope matches the captured agent flow', () => {
 
   it('an injected clock makes the requestId byte-identical across calls', () => {
     const clock = () => 1_794_817_091_999
-    const first = antigravityRequestEnvelope('gemini-4-hydrogen', false, { trajectoryId, step: 1, now: clock })
-    const second = antigravityRequestEnvelope('gemini-4-hydrogen', false, { trajectoryId, step: 1, now: clock })
-    assert.equal(first.requestId, `agent/${trajectoryId}/1794817091999/${trajectoryId}/1`)
+    const first = antigravityRequestEnvelope('gemini-4-hydrogen', false, { trajectoryId, cascadeId, step: 1, now: clock })
+    const second = antigravityRequestEnvelope('gemini-4-hydrogen', false, { trajectoryId, cascadeId, step: 1, now: clock })
+    assert.equal(first.requestId, `agent/${cascadeId}/1794817091999/${trajectoryId}/1`)
     assert.equal(first.requestId, second.requestId)
     assert.equal(first.requestId.includes(String(Date.now())), false)
   })

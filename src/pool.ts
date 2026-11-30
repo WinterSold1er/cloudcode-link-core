@@ -14,6 +14,7 @@ import {
   type ModelFamily,
 } from './types/pool-types.ts'
 import { parseResetDurationMs } from './types/config-types.ts'
+import { resolveProxyUrl } from './net.ts'
 import { isGemini4Model } from './models.ts'
 
 export function defaultPoolDir(customBase?: string): string {
@@ -65,13 +66,59 @@ export const MODEL_UNSUPPORTED_COOLDOWN_MS = 5 * 60_000
 /** Repeated 403s for the same model escalate the quarantine, but never past this bound. */
 export const MODEL_UNSUPPORTED_MAX_COOLDOWN_MS = 30 * 60_000
 
+/**
+ * Escalation ladder for repeated 403s on one (account, model base): the window doubles per strike
+ * — 5 min, 10 min, 20 min — and then holds at {@link MODEL_UNSUPPORTED_MAX_COOLDOWN_MS}.
+ * The exponent is clamped so a pathological strike count cannot overflow into a negative window.
+ */
+export function modelUnsupportedCooldownMs(strike: number): number {
+  const safeStrike = Number.isFinite(strike) && strike > 1 ? Math.min(Math.floor(strike), 8) : 1
+  return Math.min(
+    MODEL_UNSUPPORTED_COOLDOWN_MS * 2 ** (safeStrike - 1),
+    MODEL_UNSUPPORTED_MAX_COOLDOWN_MS,
+  )
+}
+
+/**
+ * Rotation fairness bound: scheduling picks the LEAST recently used eligible account, and only jumps
+ * to a higher-quota candidate when that candidate has at least this much more remaining fraction
+ * (20 percentage points) than the LRU candidate. Smaller spreads are noise — quotas move
+ * continuously, and always-draining the currently richest account is what starves the pool.
+ */
+export const SELECTION_QUOTA_PRIORITY_MARGIN = 0.2
+
+/** State of one (account, family, model base) 403 quarantine, mirrored into `account.modelCooldowns[base]`. */
+export interface ModelQuarantineState {
+  /** Wall-clock ms when the account may try this model again. */
+  cooldownUntil: number
+  /** Why the account was quarantined (upstream status + message). */
+  reason: string
+  /** Same value as `strike`; kept for the `FamilyCooldownState` shape the UI already reads. */
+  consecutiveFailures: number
+  /** 403 count on this model; drives {@link modelUnsupportedCooldownMs}. */
+  strike: number
+}
+
+/**
+ * Tri-state verdict of "can this account serve this wire model?" for one family.
+ *
+ * - `entitled`: the account's published roster covers the requested model.
+ * - `unknown`: the roster says nothing about the requested model family (no roster at all, or no
+ *   entry of that family). Absence of evidence is not a refusal, so scheduling still allows the
+ *   account to try the model with its OWN credentials.
+ * - `denied`: the roster does publish entries of that family, and they do not cover this model.
+ */
+export type ModelEntitlementState = 'entitled' | 'unknown' | 'denied'
+
 /** Verdict of "can this account serve this wire model?" for one family. */
 export interface ModelEntitlement {
   /** Effort-stripped base of the requested wire model. */
   readonly base: string
-  /** False when the account has never published a model list for this family. */
+  /** Authoritative verdict. */
+  readonly state: ModelEntitlementState
+  /** Derived view of `state`: false when the roster says nothing about the model family. */
   readonly known: boolean
-  /** True when serving the requested wire model is plausible for this account. */
+  /** Derived view of `state`: true for `entitled` and `unknown`, false only for `denied`. */
   readonly supported: boolean
 }
 
@@ -105,19 +152,49 @@ export function isServableModelId(modelId: string): boolean {
   )
 }
 
-/** Result of resolving an account capable of serving a specific model (including capability lending). */
+/**
+ * Family prefix of a model id: `gemini-4-hydrogen-high` -> `gemini-4`, `gemini-3.1-pro` ->
+ * `gemini-3.1`, `claude-sonnet-4-6` -> `claude-sonnet`. Deliberately coarser than
+ * {@link modelBaseOf}: whether an account publishes ANY entry of the requested family is what
+ * separates `unknown` from `denied`, and a sonar-only roster does say something about Gemini 4 (it
+ * publishes the generation while refusing the hydrogen ladder), so it must not read as "no data".
+ */
+export function modelSeriesOf(modelId: string): string {
+  const base = modelBaseOf(modelId)
+  const first = base.indexOf('-')
+  if (first === -1) return base
+  const second = base.indexOf('-', first + 1)
+  return second === -1 ? base : base.slice(0, second)
+}
+
+/** The sonar variant: no effort ladder of its own, and the Gemini 4 variant the pool falls back to. */
+const G4_SONAR_MODEL = 'gemini-4-hydrogen-sonar'
+
+/** Build an entitlement verdict; `known`/`supported` are derived from `state`, never set apart. */
+function entitlement(base: string, state: ModelEntitlementState): ModelEntitlement {
+  return { base, state, known: state !== 'unknown', supported: state !== 'denied' }
+}
+
+/**
+ * Result of resolving which account serves a specific model. `account` is always the account whose
+ * own credentials, quota and semaphore serve the request; `modelToUse` is the model it was resolved
+ * for and may be a fallback variant that THIS very account is capable of serving.
+ */
 export interface CapableAccountResult {
   account: ManagedAccount
-  borrowedFrom?: ManagedAccount
   modelToUse: string
   isFallback: boolean
 }
 
 /**
- * Model-level entitlement of one account.
+ * Model-level entitlement of one account, as a tri-state verdict.
  *
- * An account whose family quota carries no `models[]` list (never refreshed, or the backend did
- * not send the breakdown) is treated as ENTITLED: missing data must not disqualify the whole pool.
+ * A roster that says nothing about the requested model family - no `models[]` list at all (never
+ * refreshed), or entries that all belong to other families - is UNKNOWN, not a refusal: absence of
+ * evidence must not disqualify an account from a model it may well serve. A roster that does
+ * publish the family but not this model (a sonar-only roster asked for the hydrogen ladder, a
+ * variant the roster explicitly does not carry) stays DENIED. Unservable ids are never rescued by
+ * `unknown`.
  */
 export function modelEntitlementOf(
   account: ManagedAccount,
@@ -126,32 +203,72 @@ export function modelEntitlementOf(
 ): ModelEntitlement {
   const requested = wireModel.trim().toLowerCase()
   const base = modelBaseOf(requested)
+  if (!isServableModelId(requested)) {
+    return entitlement(base, 'denied')
+  }
   const listing = account.quotas[family]?.models
   if (!Array.isArray(listing) || listing.length === 0) {
-    return { base, known: false, supported: true }
+    return entitlement(base, 'unknown')
   }
-  if (!isServableModelId(requested)) {
-    return { base, known: true, supported: false }
+  const listedIds = listing.map((entry) =>
+    typeof entry.modelId === 'string' ? entry.modelId.trim().toLowerCase() : '',
+  )
+  // Unservable markers count as "this family was published": `gemini-4-carbon-disabled` is the
+  // backend stating its stance on Gemini 4, so such a roster is data, not an absence of data.
+  const series = modelSeriesOf(requested)
+  if (!listedIds.some((id) => id !== '' && modelSeriesOf(id) === series)) {
+    return entitlement(base, 'unknown')
   }
   const isRequestedG4 = isGemini4Model(requested)
-  const supported = listing.some((entry) => {
-    const listed = typeof entry.modelId === 'string' ? entry.modelId.trim().toLowerCase() : ''
-    if (!listed || !isServableModelId(listed)) return false
-    const listedBase = modelBaseOf(listed)
-    const hasG4Entitlement =
-      isGemini4Model(listedBase) && listedBase !== 'gemini-4-hydrogen-sonar'
-    return (
-      listed === requested ||
-      listedBase === base ||
-      (isRequestedG4 && hasG4Entitlement)
-    )
+  const supported = listedIds.some((id) => {
+    if (!id || !isServableModelId(id)) return false
+    const listedBase = modelBaseOf(id)
+    const hasG4Entitlement = isGemini4Model(listedBase) && listedBase !== G4_SONAR_MODEL
+    return id === requested || listedBase === base || (isRequestedG4 && hasG4Entitlement)
   })
-  return { base, known: true, supported }
+  return entitlement(base, supported ? 'entitled' : 'denied')
 }
 
 /** Key of the model quarantine map: one account, one family, one effort-stripped model base. */
 function modelQuarantineKey(id: string, family: ModelFamily, wireModel: string): string {
   return `${id}|${family}|${modelBaseOf(wireModel)}`
+}
+
+/** Both key spellings a model cooldown can be stored under inside `account.modelCooldowns`. */
+function modelCooldownKeys(wireModel: string): string[] {
+  const exact = wireModel.trim().toLowerCase()
+  const base = modelBaseOf(wireModel)
+  return base === exact ? [exact] : [base, exact]
+}
+
+/**
+ * The model cooldown that currently blocks this account from serving `wireModel`, or null.
+ *
+ * Both writers of `account.modelCooldowns` are honored: the 403 quarantine keys the effort-stripped
+ * BASE (`gemini-4-hydrogen-high` -> `gemini-4-hydrogen`), `recordFailure(..., { modelId })` keys the
+ * exact wire id. Expired entries are dropped from the account record while reading, so a long-lived
+ * pool cannot accumulate dead cooldowns.
+ */
+export function activeModelCooldownOf(
+  account: ManagedAccount,
+  wireModel: string,
+  now: number = Date.now(),
+): FamilyCooldownState | null {
+  const map = account.modelCooldowns
+  if (!map) return null
+  let active: FamilyCooldownState | null = null
+  for (const key of modelCooldownKeys(wireModel)) {
+    const entry = map[key]
+    if (!entry || typeof entry.cooldownUntil !== 'number') continue
+    if (entry.cooldownUntil > now) {
+      active = entry
+      continue
+    }
+    delete map[key]
+  }
+  if (active) return active
+  if (Object.keys(map).length === 0) delete account.modelCooldowns
+  return null
 }
 
 export class Semaphore {
@@ -180,15 +297,32 @@ export class Semaphore {
   }
 }
 
-/** Check if a specific account natively has entitlement for wireModel. */
+/**
+ * Entitlement only — does this account's published roster cover `wireModel`?
+ * Cooldown-agnostic on purpose: the broadcast catalog and "is this model known in the pool at all"
+ * must not flicker while one account is in a temporary quarantine.
+ *
+ * Strict verdict only: `entitled`. A roster that says nothing about the model family (`unknown`)
+ * keeps the account schedulable through {@link hasModelCapability}, but it must not make the model
+ * known in the pool - the catalog never advertises a generation no account ever published.
+ */
+export function hasNativeModelEntitlement(account: ManagedAccount, wireModel: string): boolean {
+  if (!wireModel || !wireModel.trim()) return false
+  const trimmed = wireModel.trim()
+  return modelEntitlementOf(account, modelFamilyOf(trimmed), trimmed).state === 'entitled'
+}
+
+/**
+ * Can this account serve `wireModel` RIGHT NOW? An entitlement that is not an explicit refusal
+ * (`entitled` or `unknown`) AND no active model cooldown (rate limit from `recordFailure`, or a
+ * persisted 403 quarantine from `recordModelUnsupported`). The quarantine map itself belongs to the
+ * pool; its callers layer `getModelQuarantine` on top of this gate.
+ */
 export function hasModelCapability(account: ManagedAccount, wireModel: string): boolean {
   if (!wireModel || !wireModel.trim()) return false
   const trimmed = wireModel.trim()
-  if (!isServableModelId(trimmed)) return false
-  const family = modelFamilyOf(trimmed)
-  const listing = account.quotas[family]?.models
-  if (!Array.isArray(listing) || listing.length === 0) return false
-  return modelEntitlementOf(account, family, trimmed).supported
+  if (modelEntitlementOf(account, modelFamilyOf(trimmed), trimmed).state === 'denied') return false
+  return activeModelCooldownOf(account, trimmed) === null
 }
 
 export class AccountPoolManager {
@@ -200,14 +334,37 @@ export class AccountPoolManager {
   private readonly accountSemaphores = new Map<string, Semaphore>()
   private readonly runtimeActiveAccountIds = new Map<ModelFamily, string>()
   /**
-   * Model-scoped soft failures: `id|family|modelBase` -> quarantine state. Populated when the
-   * backend answers 403 for a model an account is not entitled to. Runtime-only on purpose —
-   * entitlement is re-probed from `quotas[family].models` after a quota refresh, and a stale
-   * "this account cannot do X" verdict must never outlive the process that observed it.
+   * Process-scoped "last scheduled for an attempt" clock, keyed by account id. Round-robin rotation
+   * needs recency of ATTEMPTS, not of successes: an account whose request then failed must still move
+   * to the back of the queue, otherwise the same failing accounts stay at the head of it forever.
+   * `account.lastUsedAt` (persisted, written on success) carries the rotation across restarts.
    */
-  private readonly modelQuarantine = new Map<string, { cooldownUntil: number; reason: string; consecutiveFailures: number }>()
+  private readonly selectionTimes = new Map<string, number>()
+  /**
+   * Monotone tie-break for {@link selectionTimes}. Parallel sessions stamp several attempts inside
+   * one millisecond, where wall-clock stamps tie and the ordering would fall back to pool order —
+   * handing every request to the first account in the pool. This counter never ties.
+   */
+  private readonly selectionAttempts = new Map<string, number>()
+  private selectionAttemptSeq = 0
+  /**
+   * Model-scoped soft failures: `id|family|modelBase` -> quarantine state. Populated when the
+   * backend answers 403 for a model an account is not entitled to.
+   *
+   * This map is the HOT copy of {@link ManagedAccount.modelCooldowns}; the persisted map is the
+   * durable copy and the source of truth for the strike ladder. Keeping the verdict in memory only
+   * is what made the failure unbounded: every TTL expiry (and every host restart) put the same
+   * accounts back at the head of the queue, each attempt burning 1-2 s before failover. Reads
+   * hydrate the hot copy from the persisted entry; writes update both and persist.
+   */
+  private readonly modelQuarantine = new Map<string, ModelQuarantineState>()
   private writeQueue: Promise<void> = Promise.resolve()
   private lowQuotaThreshold = 0.05
+  /**
+   * Pool-level (global) proxy fallback, set from the plugin config by `setDefaultProxy`.
+   * Precedence for any request: `account.proxyUrl` -> this value -> environment proxies.
+   */
+  private defaultProxyUrl?: string
 
   constructor(baseDir = defaultPoolDir(), lowQuotaThreshold = 0.05) {
     this.baseDir = baseDir
@@ -219,6 +376,10 @@ export class AccountPoolManager {
       chmodSync(this.baseDir, 0o700)
     } catch {}
     this.data = this.load()
+    // Drop model cooldowns whose deadline has already passed before anything reads them, so a pool
+    // that has been restarted many times does not carry every 403 verdict it ever recorded. The
+    // slimmed record reaches `pool.json` on the next persist.
+    for (const acc of this.data.accounts) this.pruneModelCooldowns(acc, Date.now())
     this.bootstrapDefaultAccount()
     this.normalizeLegacyPrimary()
     this.normalizeAccountAliases()
@@ -236,6 +397,30 @@ export class AccountPoolManager {
 
   getLowQuotaThreshold(): number {
     return this.lowQuotaThreshold
+  }
+
+  /**
+   * Set (or clear, with `undefined`) the pool-level proxy fallback used by every request that the
+   * pool or the quota service issues for an account WITHOUT its own `proxyUrl`.
+   * Values are trimmed here; an empty or whitespace-only string clears the setting. The value is
+   * runtime configuration, not per-account state, so it is not written to `pool.json`.
+   */
+  setDefaultProxy(url: string | undefined): void {
+    const trimmed = typeof url === 'string' ? url.trim() : ''
+    this.defaultProxyUrl = trimmed || undefined
+  }
+
+  /** The pool-level proxy fallback currently in effect, or `undefined` when unset. */
+  getDefaultProxy(): string | undefined {
+    return this.defaultProxyUrl
+  }
+
+  /**
+   * Effective proxy for one account: per-account override first, then the pool-level default.
+   * `undefined` means "no explicit proxy" — the request then falls back to the environment proxies.
+   */
+  proxyFor(account: ManagedAccount | undefined | null): string | undefined {
+    return resolveProxyUrl(account?.proxyUrl, this.defaultProxyUrl)
   }
 
   private load(): AccountPoolData {
@@ -737,33 +922,79 @@ export class AccountPoolManager {
     this.persist()
   }
 
-  recordFailure(id: string, family: ModelFamily, reason: string, serverResetTime?: string): void {
+  recordFailure(
+    id: string,
+    family: ModelFamily,
+    reason: string,
+    serverResetTime?: string | number,
+    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+  ): void {
     const acc = this.getAccount(id)
     if (!acc) return
 
-    const prev = acc.cooldowns[family]
+    const modelId = opts?.modelId?.trim()
+    const prev = modelId ? acc.modelCooldowns?.[modelId] : acc.cooldowns[family]
     const failures = (prev?.consecutiveFailures ?? 0) + 1
 
     let cooldownUntil: number
-    const parsedDuration = parseResetDurationMs(serverResetTime || reason)
-
-    if (serverResetTime && !parsedDuration) {
-      const parsed = Date.parse(serverResetTime)
-      if (!Number.isNaN(parsed) && parsed > Date.now()) {
-        cooldownUntil = parsed + 10_000 // 10s safety buffer
+    if (typeof serverResetTime === 'number') {
+      if (Number.isFinite(serverResetTime) && serverResetTime > 0) {
+        cooldownUntil = Date.now() + serverResetTime
       } else {
         cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
       }
-    } else if (parsedDuration && parsedDuration > 0) {
-      cooldownUntil = Date.now() + parsedDuration + 10_000
     } else {
-      cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+      const resetStr = serverResetTime ?? opts?.resetTime
+      const parsedDuration = parseResetDurationMs(resetStr || reason)
+
+      if (resetStr && !parsedDuration) {
+        const parsed = Date.parse(resetStr)
+        if (!Number.isNaN(parsed) && parsed > Date.now()) {
+          cooldownUntil = parsed + 10_000 // 10s safety buffer
+        } else {
+          cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+        }
+      } else if (parsedDuration && parsedDuration > 0) {
+        cooldownUntil = Date.now() + parsedDuration + 10_000
+      } else {
+        cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+      }
     }
 
-    acc.cooldowns[family] = {
-      cooldownUntil,
-      reason,
-      consecutiveFailures: failures,
+    if (modelId) {
+      acc.modelCooldowns ??= {}
+      acc.modelCooldowns[modelId] = {
+        cooldownUntil,
+        until: cooldownUntil,
+        reason,
+        consecutiveFailures: failures,
+        updatedAt: Date.now(),
+      }
+      if (opts?.quotaExhausted) {
+        acc.modelQuotas ??= {}
+        acc.modelQuotas[modelId] = {
+          ...acc.modelQuotas[modelId],
+          remainingFraction: 0,
+          ...(opts.resetTime !== undefined ? { resetTime: opts.resetTime } : {}),
+          updatedAt: Date.now(),
+        }
+      }
+    } else {
+      acc.cooldowns[family] = {
+        cooldownUntil,
+        until: cooldownUntil,
+        reason,
+        consecutiveFailures: failures,
+        updatedAt: Date.now(),
+      }
+      if (opts?.quotaExhausted) {
+        acc.quotas[family] = {
+          ...acc.quotas[family],
+          remainingFraction: 0,
+          ...(opts.resetTime !== undefined ? { resetTime: opts.resetTime } : {}),
+          updatedAt: Date.now(),
+        }
+      }
     }
     this.persist()
   }
@@ -777,51 +1008,129 @@ export class AccountPoolManager {
    * `No authenticated Antigravity account available` while every account was actually signed in.
    * Repeated refusals for the same model escalate the quarantine within
    * {@link MODEL_UNSUPPORTED_MAX_COOLDOWN_MS}.
+   *
+   * The verdict is written to BOTH the hot map and `account.modelCooldowns[modelBase]`, and
+   * persisted. Keeping it in memory alone was the root cause of the observed failover loop: the
+   * quarantine expired (or the host restarted), the same entitled-but-refused accounts were picked
+   * first again because they had the highest remaining quota, and each cycle burned 1-2 s per
+   * account before failing over.
    */
   recordModelUnsupported(id: string, family: ModelFamily, wireModel: string, reason?: string): void {
     const acc = this.getAccount(id)
     if (!acc) return
+    const now = Date.now()
     const key = modelQuarantineKey(id, family, wireModel)
-    const prev = this.modelQuarantine.get(key)
-    const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1
-    const cooldownMs = Math.min(
-      MODEL_UNSUPPORTED_COOLDOWN_MS * consecutiveFailures,
-      MODEL_UNSUPPORTED_MAX_COOLDOWN_MS,
-    )
-    this.modelQuarantine.set(key, {
-      cooldownUntil: Date.now() + cooldownMs,
-      reason: reason || `Model '${wireModel}' refused by this account`,
-      consecutiveFailures,
-    })
+    const base = modelBaseOf(wireModel)
+    // The persisted entry is the source of truth for the strike: after a restart the hot map is
+    // empty, and reading only the hot map would restart the ladder at 5 min forever.
+    const persisted = acc.modelCooldowns?.[base]
+    const strike = Math.max(persisted?.strike ?? 0, this.modelQuarantine.get(key)?.strike ?? 0) + 1
+    const entryReason = reason || `Model '${wireModel}' refused by this account`
+    const state: ModelQuarantineState = {
+      cooldownUntil: now + modelUnsupportedCooldownMs(strike),
+      reason: entryReason,
+      consecutiveFailures: strike,
+      strike,
+    }
+    this.modelQuarantine.set(key, state)
+    acc.modelCooldowns ??= {}
+    acc.modelCooldowns[base] = {
+      cooldownUntil: state.cooldownUntil,
+      until: state.cooldownUntil,
+      reason: state.reason,
+      consecutiveFailures: state.consecutiveFailures,
+      strike: state.strike,
+      updatedAt: now,
+    }
+    // Opportunistic GC: a long-lived pool must not keep every 403 verdict it has ever seen. The
+    // entry just written is live, so it survives its own prune pass.
+    this.pruneModelCooldowns(acc, now)
+    this.persist()
   }
 
-  /** Current model quarantine for an account, or null when none applies (expired entries cleared). */
-  getModelQuarantine(id: string, family: ModelFamily, wireModel: string): {
-    cooldownUntil: number
-    reason: string
-    consecutiveFailures: number
-  } | null {
-    const key = modelQuarantineKey(id, family, wireModel)
-    const entry = this.modelQuarantine.get(key)
-    if (!entry) return null
-    if (entry.cooldownUntil <= Date.now()) {
-      this.modelQuarantine.delete(key)
-      return null
+  /**
+   * Remove expired model cooldowns from one account. Returns true when anything was dropped so the
+   * caller can persist the smaller record. Entries with a corrupt/missing deadline are treated as
+   * expired — a dead entry that no reader can honour is worse than no entry.
+   */
+  private pruneModelCooldowns(acc: ManagedAccount, now: number): boolean {
+    const map = acc.modelCooldowns
+    if (!map) return false
+    let pruned = false
+    for (const [key, entry] of Object.entries(map)) {
+      const deadline = entry?.cooldownUntil
+      if (!entry || typeof deadline !== 'number' || !Number.isFinite(deadline) || deadline <= now) {
+        delete map[key]
+        pruned = true
+      }
     }
-    return entry
+    if (pruned && Object.keys(map).length === 0) delete acc.modelCooldowns
+    else if (Object.keys(map).length === 0) {
+      // An empty map is noise in `pool.json` and in `/status`: drop the field instead of leaving
+      // `modelCooldowns: {}` behind for the UI to interpret.
+      delete acc.modelCooldowns
+      return true
+    }
+    return pruned
+  }
+
+  /**
+   * Current model quarantine for an account, or null when none applies (expired entries cleared).
+   * A persisted `modelCooldowns[modelBase]` written by an earlier process — or an earlier failover
+   * round — is hydrated into the hot map, so a restart does not re-admit an account Google just
+   * refused.
+   */
+  getModelQuarantine(id: string, family: ModelFamily, wireModel: string): ModelQuarantineState | null {
+    const key = modelQuarantineKey(id, family, wireModel)
+    const now = Date.now()
+    const hot = this.modelQuarantine.get(key)
+    if (hot) {
+      if (hot.cooldownUntil <= now) {
+        this.modelQuarantine.delete(key)
+        return null
+      }
+      return hot
+    }
+    const acc = this.getAccount(id)
+    if (!acc) return null
+    const persisted = activeModelCooldownOf(acc, wireModel, now)
+    // Only a 403 quarantine carries `strike`. A plain rate-limit cooldown stays handled by the
+    // model-cooldown check in `isAccountHealthy` and must not seed the escalation ladder.
+    if (!persisted || typeof persisted.strike !== 'number') return null
+    const state: ModelQuarantineState = {
+      cooldownUntil: persisted.cooldownUntil,
+      reason: persisted.reason,
+      consecutiveFailures: persisted.consecutiveFailures ?? persisted.strike,
+      strike: persisted.strike,
+    }
+    this.modelQuarantine.set(key, state)
+    return state
   }
 
   /** Drop model quarantines (all accounts / one account / one family). Used by `/ccl` remediation. */
   clearModelQuarantine(id?: string, family?: ModelFamily): void {
+    let cleared = false
     for (const key of [...this.modelQuarantine.keys()]) {
-      const [accId, accFamily] = key.split('|')
+      const parts = key.split('|')
+      const accId = parts[0] ?? ''
+      const accFamily = parts[1] ?? ''
       if (id && accId !== id) continue
       if (family && accFamily !== family) continue
       this.modelQuarantine.delete(key)
+      // Third key segment is the model base: drop the same entry from the persisted map, otherwise
+      // a remediation click is silently undone by the next restart.
+      const base = parts.slice(2).join('|')
+      const acc = this.getAccount(accId)
+      if (acc?.modelCooldowns?.[base]) {
+        delete acc.modelCooldowns[base]
+        if (Object.keys(acc.modelCooldowns).length === 0) delete acc.modelCooldowns
+      }
+      cleared = true
     }
+    if (cleared) this.persist()
   }
 
-  recordSuccess(id: string, family: ModelFamily): void {
+  recordSuccess(id: string, family: ModelFamily, wireModel?: string): void {
     const acc = this.getAccount(id)
     if (!acc) return
     acc.lastUsedAt = Date.now()
@@ -832,19 +1141,45 @@ export class AccountPoolManager {
     if (acc.cooldowns[family]) {
       delete acc.cooldowns[family]
     }
+    const modelKey = wireModel?.trim()
+    if (modelKey) {
+      // A request that this exact account+model actually served is the proof the verdict no longer
+      // holds: clear the hot copy AND the persisted entry, which resets the strike ladder to zero.
+      this.modelQuarantine.delete(modelQuarantineKey(acc.id, family, modelKey))
+      for (const key of modelCooldownKeys(modelKey)) {
+        if (acc.modelCooldowns?.[key]) delete acc.modelCooldowns[key]
+      }
+    }
+    this.pruneModelCooldowns(acc, Date.now())
     this.persist()
   }
 
-  clearCooldown(id?: string, family?: ModelFamily): void {
+  clearCooldown(id?: string, family?: ModelFamily, wireModel?: string): void {
+    const modelKey = wireModel?.trim()
+    const clearForAccount = (acc: ManagedAccount) => {
+      if (modelKey) {
+        if (acc.modelCooldowns) delete acc.modelCooldowns[modelKey]
+        return
+      }
+      if (family) {
+        delete acc.cooldowns[family]
+        if (acc.modelCooldowns) {
+          for (const m of Object.keys(acc.modelCooldowns)) {
+            if (modelFamilyOf(m) === family) delete acc.modelCooldowns[m]
+          }
+        }
+      } else {
+        acc.cooldowns = {}
+        if (acc.modelCooldowns) acc.modelCooldowns = {}
+      }
+    }
     if (id) {
       const acc = this.getAccount(id)
       if (!acc) return
-      if (family) delete acc.cooldowns[family]
-      else acc.cooldowns = {}
+      clearForAccount(acc)
     } else {
       for (const acc of this.data.accounts) {
-        if (family) delete acc.cooldowns[family]
-        else acc.cooldowns = {}
+        clearForAccount(acc)
       }
     }
     this.persist()
@@ -887,10 +1222,25 @@ export class AccountPoolManager {
       }
     }
     if (wireModel?.trim()) {
-      // Model-level entitlement: the account's own quota snapshot lists the ids it can serve.
-      if (!modelEntitlementOf(account, family, wireModel).supported) return false
+      const modelKey = wireModel.trim()
+      // Model-level entitlement: a roster that publishes this family and refuses the model
+      // disqualifies the account; a roster that says nothing about the family leaves it eligible.
+      if (modelEntitlementOf(account, family, wireModel).state === 'denied') return false
       // Soft 403 quarantine recorded earlier for this exact model base.
       if (this.getModelQuarantine(account.id, family, wireModel)) return false
+      // Model-level cooldown recorded via recordFailure(..., { modelId }) (exact wire id) or the
+      // persisted 403 quarantine (effort-stripped base). Expired entries are pruned while reading.
+      if (activeModelCooldownOf(account, wireModel, now)) return false
+      // Model-level quota exhaustion recorded via recordFailure(..., { modelId, quotaExhausted: true }).
+      const modelQuota = account.modelQuotas?.[modelKey]
+      if (modelQuota && typeof modelQuota.remainingFraction === 'number' && modelQuota.remainingFraction <= threshold) {
+        if (modelQuota.resetTime) {
+          const resetMs = Date.parse(modelQuota.resetTime)
+          if (!Number.isNaN(resetMs) && resetMs > now) return false
+        } else if (modelQuota.remainingFraction <= 0) {
+          return false
+        }
+      }
     }
     return true
   }
@@ -914,30 +1264,52 @@ export class AccountPoolManager {
       return pinned
     }
 
-    // Round-robin: Quota-Aware Selection — pick account with highest 5H remaining quota,
-    // rotate in round-robin order when quotas are equal (e.g. all accounts at 100%).
+    // Round-robin: rotation fairness. Sorting by remaining quota descending drains one account until
+    // it is exhausted while the others idle, and it re-places the same entitled-but-refused accounts
+    // at the head of the queue on every cycle. Least recently used first is the fair order; a quota
+    // advantage overrides it only when it is big enough to matter (>= 20 percentage points), so a
+    // nearly-exhausted account is still skipped.
     if (this.data.mode === 'round-robin' && candidates.length > 1) {
-      const activeId = this.runtimeActiveAccountIds.get(family) ?? this.data.activeAccountIds?.[family]
-      const lastIndex = activeId ? this.data.accounts.findIndex((a) => a.id === activeId) : -1
-      const total = this.data.accounts.length
+      const modelKey = wireModel?.trim()
+      const remainingOf = (acc: ManagedAccount): number => {
+        const frac =
+          (modelKey ? acc.modelQuotas?.[modelKey]?.remainingFraction : undefined) ??
+          acc.quotas[family]?.remainingFraction ??
+          1.0
+        return typeof frac === 'number' && Number.isFinite(frac) ? frac : 1.0
+      }
+      const lastTouchedOf = (acc: ManagedAccount): number => {
+        const persisted =
+          typeof acc.lastUsedAt === 'number' && Number.isFinite(acc.lastUsedAt) ? acc.lastUsedAt : 0
+        return Math.max(persisted, this.selectionTimes.get(acc.id) ?? 0)
+      }
+      const attemptOf = (acc: ManagedAccount): number => this.selectionAttempts.get(acc.id) ?? 0
+      // Deterministic ordering: recency, then attempt order (the tie-break that survives stamps
+      // landing in the same millisecond), then pool order, then id. Same input, same pick, always.
+      const byRecency = (a: { acc: ManagedAccount; index: number }, b: { acc: ManagedAccount; index: number }): number =>
+        lastTouchedOf(a.acc) - lastTouchedOf(b.acc) ||
+        attemptOf(a.acc) - attemptOf(b.acc) ||
+        a.index - b.index ||
+        (a.acc.id < b.acc.id ? -1 : a.acc.id > b.acc.id ? 1 : 0)
+      const byRemaining = (a: { acc: ManagedAccount; index: number }, b: { acc: ManagedAccount; index: number }): number =>
+        remainingOf(b.acc) - remainingOf(a.acc) ||
+        a.index - b.index ||
+        (a.acc.id < b.acc.id ? -1 : a.acc.id > b.acc.id ? 1 : 0)
 
-      const sorted = candidates.slice().sort((a, b) => {
-        const aFrac = a.quotas[family]?.remainingFraction ?? 1.0
-        const bFrac = b.quotas[family]?.remainingFraction ?? 1.0
-        if (Math.abs(bFrac - aFrac) >= 0.001) {
-          return bFrac - aFrac // descending: most remaining first
-        }
+      const ranked = candidates.map((acc, index) => ({ acc, index }))
+      const lruPick = ranked.slice().sort(byRecency)[0]!
+      const richestPick = ranked.slice().sort(byRemaining)[0]!
+      const chosen =
+        remainingOf(richestPick.acc) - remainingOf(lruPick.acc) >= SELECTION_QUOTA_PRIORITY_MARGIN
+          ? richestPick
+          : lruPick
 
-        // Equal fraction: rotate in circular order after the last active account
-        const aIndex = this.data.accounts.indexOf(a)
-        const bIndex = this.data.accounts.indexOf(b)
-        const aDist = lastIndex !== -1 ? (aIndex - lastIndex - 1 + total) % total : aIndex
-        const bDist = lastIndex !== -1 ? (bIndex - lastIndex - 1 + total) % total : bIndex
-        return aDist - bDist
-      })
-      const chosen = sorted[0]!
-      this.runtimeActiveAccountIds.set(family, chosen.id)
-      return chosen
+      // Stamp the attempt (not only the success) so the account just used moves to the back.
+      this.selectionTimes.set(chosen.acc.id, Date.now())
+      this.selectionAttemptSeq += 1
+      this.selectionAttempts.set(chosen.acc.id, this.selectionAttemptSeq)
+      this.runtimeActiveAccountIds.set(family, chosen.acc.id)
+      return chosen.acc
     }
 
     // Default 'sequential' (Sticky Sequential Drain): — 恢复原始逻辑
@@ -969,8 +1341,9 @@ export class AccountPoolManager {
     return nextAccount
   }
 
-  getEarliestResetCountdown(family: ModelFamily): number | null {
+  getEarliestResetCountdown(family: ModelFamily, wireModel?: string): number | null {
     const now = Date.now()
+    const modelKey = wireModel?.trim()
     let earliest: number | null = null
     for (const acc of this.data.accounts) {
       if (!acc.enabled || acc.authRequired) continue
@@ -978,6 +1351,24 @@ export class AccountPoolManager {
       const cd = acc.cooldowns[family]
       if (cd && cd.cooldownUntil > now) {
         accReset = Math.max(accReset ?? 0, cd.cooldownUntil)
+      }
+      if (modelKey) {
+        const modelCd = activeModelCooldownOf(acc, modelKey, now)
+        if (modelCd) {
+          accReset = Math.max(accReset ?? 0, modelCd.cooldownUntil)
+        }
+        const modelQuota = acc.modelQuotas?.[modelKey]
+        if (
+          modelQuota &&
+          typeof modelQuota.remainingFraction === 'number' &&
+          modelQuota.remainingFraction <= this.lowQuotaThreshold &&
+          modelQuota.resetTime
+        ) {
+          const resetMs = Date.parse(modelQuota.resetTime)
+          if (!Number.isNaN(resetMs) && resetMs > now) {
+            accReset = Math.max(accReset ?? 0, resetMs)
+          }
+        }
       }
       const quota = acc.quotas[family]
       if (quota && typeof quota.remainingFraction === 'number' && quota.remainingFraction <= this.lowQuotaThreshold) {
@@ -1034,18 +1425,23 @@ export class AccountPoolManager {
 
     if (wireModel?.trim()) {
       // Entitlement blocks scheduling only when every signed-in account is KNOWN not to serve the
-      // model. Accounts whose model list was never refreshed stay "unknown = allowed".
+      // model. Accounts whose roster was never refreshed, or that never list this model family,
+      // stay "unknown = allowed".
       const allKnownUnsupported = authValidAccounts.every(
-        (a) => !modelEntitlementOf(a, family, wireModel).supported,
+        (a) => modelEntitlementOf(a, family, wireModel).state === 'denied',
       )
       if (allKnownUnsupported) {
         return { hasAccount: true, suppressed: true, reason: 'model_not_available', resetInMs: null }
       }
     }
 
-    const resetInMs = this.getEarliestResetCountdown(family)
+    const modelKey = wireModel?.trim()
+    const now = Date.now()
+    const resetInMs = this.getEarliestResetCountdown(family, modelKey)
     const hasRateLimitCooldown = authValidAccounts.some(
-      (a) => a.cooldowns[family] && a.cooldowns[family]!.cooldownUntil > Date.now(),
+      (a) =>
+        (a.cooldowns[family] && a.cooldowns[family]!.cooldownUntil > now) ||
+        (modelKey ? activeModelCooldownOf(a, modelKey, now) !== null : false),
     )
     const reason = hasRateLimitCooldown ? 'rate_limited' : 'quota_exhausted'
 
@@ -1065,42 +1461,26 @@ export class AccountPoolManager {
   /** Check if any account in the pool (even if in cooldown) has entitlement for wireModel. */
   isModelKnownInPool(wireModel: string): boolean {
     const family = modelFamilyOf(wireModel)
-    return this.data.accounts.some((acc) => acc.enabled && this.hasModelCapability(acc, wireModel))
+    return this.data.accounts.some((acc) => acc.enabled && hasNativeModelEntitlement(acc, wireModel))
   }
 
   /**
-   * Dynamically find a healthy account in the pool that natively supports wireModel.
-   * Never hardcodes account IDs or emails; dynamically probes pool account quotas.
-   */
-  findCapableAccount(family: ModelFamily, wireModel: string): ManagedAccount | null {
-    const candidates = this.data.accounts.filter(
-      (acc) =>
-        this.isAccountHealthy(acc, family) &&
-        this.hasModelCapability(acc, wireModel) &&
-        !this.getModelQuarantine(acc.id, family, wireModel),
-    )
-    if (candidates.length === 0) return null
-    return (
-      candidates.slice().sort((a, b) => {
-        const aFrac = a.quotas[family]?.remainingFraction ?? 1.0
-        const bFrac = b.quotas[family]?.remainingFraction ?? 1.0
-        return bFrac - aFrac
-      })[0] ?? null
-    )
-  }
-
-  /**
-   * Resolve an account capable of serving wireModel, leveraging capability lending if necessary.
-   * If preferredAccountId is healthy but lacks native entitlement (e.g. regular account requesting
-   * high-tier Gemini 4), transparently borrows a privileged account's credentials while keeping
-   * session affinity. If no privileged account is available, falls back to gemini-4-hydrogen-sonar.
+   * Resolve the account that serves `wireModel` with its OWN credentials.
+   *
+   * No credential lending anywhere: the returned `account` is the account whose token, quota and
+   * semaphore carry the request, so the session binds to it and success/failure accounting lands on
+   * it. Preference order is unchanged (pin / session-bound first, then the family+model scheduling
+   * strategy); `modelToUse` may still be a fallback variant, but only one this very account is
+   * capable of serving.
    */
   getCapableAccount(wireModel: string, preferredAccountId?: string): CapableAccountResult | null {
     const family = modelFamilyOf(wireModel)
     const preferred = preferredAccountId ? this.getAccount(preferredAccountId) ?? null : this.getPinnedAccount()
 
-    // 1. Preferred account exists, is healthy, and natively supports wireModel
-    if (preferred && this.isAccountHealthy(preferred, family) && this.hasModelCapability(preferred, wireModel)) {
+    // 1. Preferred (pinned or session-bound) account keeps the session only while IT can serve the
+    //    requested model: healthy for the family, not refused by its own roster, and clear of any
+    //    model-level quarantine, cooldown or model-quota exhaustion.
+    if (preferred && this.isAccountHealthy(preferred, family, wireModel)) {
       return {
         account: preferred,
         modelToUse: wireModel,
@@ -1108,88 +1488,36 @@ export class AccountPoolManager {
       }
     }
 
-    // 2. Preferred account exists and is healthy for family, but lacks native entitlement for wireModel
-    if (preferred && this.isAccountHealthy(preferred, family)) {
-      const capable = this.findCapableAccount(family, wireModel)
-      if (capable && capable.id !== preferred.id) {
-        console.log(
-          '[G4-Lend] Borrowing account ' +
-            capable.id +
-            ' (' +
-            capable.email +
-            ') for ' +
-            preferred.id +
-            ' (' +
-            preferred.email +
-            ') to serve ' +
-            wireModel,
-        )
-        return {
-          account: preferred,
-          borrowedFrom: capable,
-          modelToUse: wireModel,
-          isFallback: false,
-        }
-      }
-      if (
-        this.isModelKnownInPool(wireModel) &&
-        isGemini4Model(wireModel) &&
-        wireModel.trim().toLowerCase() !== 'gemini-4-hydrogen-sonar'
-      ) {
-        return {
-          account: preferred,
-          modelToUse: 'gemini-4-hydrogen-sonar',
-          isFallback: true,
-        }
-      }
-      return null
-    }
-
-    // 3. No preferred account or preferred is unhealthy: select an account from pool
-    const nativeAccount = this.selectAccount(family, wireModel)
-    if (nativeAccount) {
+    // 2. Otherwise the family+model scheduling picks the server, and that account becomes the one
+    //    the session is bound to.
+    const selected = this.selectAccount(family, wireModel)
+    if (selected) {
       return {
-        account: nativeAccount,
+        account: selected,
         modelToUse: wireModel,
         isFallback: false,
       }
     }
 
-    const candidate = this.selectAccount(family)
-    if (candidate) {
-      const capable = this.findCapableAccount(family, wireModel)
-      if (capable && capable.id !== candidate.id) {
-        console.log(
-          '[G4-Lend] Borrowing account ' +
-            capable.id +
-            ' (' +
-            capable.email +
-            ') for ' +
-            candidate.id +
-            ' (' +
-            candidate.email +
-            ') to serve ' +
-            wireModel,
-        )
+    // 3. Nothing can serve the requested Gemini 4 variant. The sonar variant is a different model,
+    //    so it is resolved on its own merits: the pinned/bound account first (session affinity),
+    //    then any account that can serve it - always served by that account itself.
+    if (isGemini4Model(wireModel) && wireModel.trim().toLowerCase() !== G4_SONAR_MODEL) {
+      if (preferred && this.isAccountHealthy(preferred, family, G4_SONAR_MODEL)) {
         return {
-          account: candidate,
-          borrowedFrom: capable,
-          modelToUse: wireModel,
-          isFallback: false,
-        }
-      }
-      if (
-        this.isModelKnownInPool(wireModel) &&
-        isGemini4Model(wireModel) &&
-        wireModel.trim().toLowerCase() !== 'gemini-4-hydrogen-sonar'
-      ) {
-        return {
-          account: candidate,
-          modelToUse: 'gemini-4-hydrogen-sonar',
+          account: preferred,
+          modelToUse: G4_SONAR_MODEL,
           isFallback: true,
         }
       }
-      return null
+      const fallbackAccount = this.selectAccount(family, G4_SONAR_MODEL)
+      if (fallbackAccount) {
+        return {
+          account: fallbackAccount,
+          modelToUse: G4_SONAR_MODEL,
+          isFallback: true,
+        }
+      }
     }
 
     return null
@@ -1219,9 +1547,9 @@ export class AccountPoolManager {
       for (const acc of this.data.accounts) {
         if (!acc.enabled || acc.authRequired) continue
         if (
-          this.hasModelCapability(acc, 'gemini-4-hydrogen') ||
-          this.hasModelCapability(acc, 'gemini-4-argon') ||
-          this.hasModelCapability(acc, 'gemini-4-hydrogen-sonar')
+          hasNativeModelEntitlement(acc, 'gemini-4-hydrogen') ||
+          hasNativeModelEntitlement(acc, 'gemini-4-argon') ||
+          hasNativeModelEntitlement(acc, 'gemini-4-hydrogen-sonar')
         ) {
           hasG4 = true
           break

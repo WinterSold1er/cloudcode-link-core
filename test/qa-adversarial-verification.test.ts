@@ -318,16 +318,18 @@ describe('QA Adversarial Verification Suite: Boundary, Failure Paths & Externali
 
     it('AC-04: requestId byte-level determinism without Date.now() or Math.random()', () => {
       const traj = 'constant-traj-id'
-      const envelopeA = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 5, now: () => 1794817091999 })
-      const envelopeB = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 5, now: () => 1794817091999 })
+      const cascade = 'constant-cascade-id'
+      const envelopeA = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, cascadeId: cascade, step: 5, now: () => 1794817091999 })
+      const envelopeB = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, cascadeId: cascade, step: 5, now: () => 1794817091999 })
 
-      assert.equal(envelopeA.requestId, 'agent/constant-traj-id/1794817091999/constant-traj-id/5')
+      assert.equal(envelopeA.requestId, 'agent/constant-cascade-id/1794817091999/constant-traj-id/5')
       assert.equal(envelopeA.requestId, envelopeB.requestId)
-      assert.equal(envelopeA.labels.last_step_index, '5')
+      assert.equal(envelopeA.labels.last_step_index, '4')
+      assert.equal(envelopeA.labels.request_id, 'constant-traj-id-4')
       assert.equal(envelopeA.labels.trajectory_id, traj)
     })
 
-    it('AC-05: systemInstruction strictly strips role user across diverse system inputs', async () => {
+    it('AC-05: systemInstruction includes role user across diverse system inputs', async () => {
       let capturedRequest: any = null
       const server = createServer((req, res) => {
         let raw = ''
@@ -380,7 +382,7 @@ describe('QA Adversarial Verification Suite: Boundary, Failure Paths & Externali
 
           const sysInst = capturedRequest.request.systemInstruction
           assert.ok(sysInst, 'systemInstruction must exist')
-          assert.equal(sysInst.role, undefined, 'systemInstruction.role MUST be undefined (no role user allowed)')
+          assert.equal(sysInst.role, 'user', 'systemInstruction.role MUST be user (matching agy 1.3.5)')
           assert.deepEqual(sysInst.parts, [{ text: sys }])
         }
       } finally {

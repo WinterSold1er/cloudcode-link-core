@@ -22,6 +22,7 @@ export async function* mapRobinResponsesToChunks(
   let currentBlock: ActiveBlock | null = null
   let firstChunkEmitted = false
   let accumulatedChars = 0
+  let lastFullText = ''
 
   const notifyFirstEmit = () => {
     if (!firstChunkEmitted) {
@@ -106,11 +107,20 @@ export async function* mapRobinResponsesToChunks(
 
         // Output Text
         let textToEmit = deltaText
-        if (!textToEmit && fullText) {
-          const prevLen = currentBlock?.type === 'text' ? currentBlock.text.length : 0
-          if (fullText.length > prevLen) {
-            textToEmit = fullText.slice(prevLen)
+        if (textToEmit && textToEmit.length > 0) {
+          lastFullText = fullText ?? lastFullText + textToEmit
+        } else if (fullText) {
+          if (fullText.startsWith(lastFullText)) {
+            textToEmit = fullText.slice(lastFullText.length)
+          } else {
+            let lcp = 0
+            const minLen = Math.min(lastFullText.length, fullText.length)
+            while (lcp < minLen && lastFullText.charCodeAt(lcp) === fullText.charCodeAt(lcp)) {
+              lcp++
+            }
+            textToEmit = fullText.slice(lcp)
           }
+          lastFullText = fullText
         }
 
         if (textToEmit && textToEmit.length > 0) {

@@ -24,7 +24,7 @@ import { antigravityRequestEnvelope } from '../src/client.ts'
 
 describe('M2: Converters & Sanitizer', () => {
   describe('Schema Converter', () => {
-    it('convertTools handles Gemini model with parametersJsonSchema', () => {
+    it('convertTools handles Gemini model with sanitized parameters (no parametersJsonSchema)', () => {
       const tools: ToolSchema[] = [
         {
           name: 'get_weather',
@@ -32,24 +32,29 @@ describe('M2: Converters & Sanitizer', () => {
           parameters: {
             $schema: 'http://json-schema.org/draft-07/schema#',
             type: 'object',
+            additionalProperties: false,
             properties: {
-              location: { type: 'string', description: 'City name' },
+              location: { type: 'string', description: 'City name', minLength: 1 },
             },
             required: ['location'],
           },
         },
       ]
 
-      const converted = convertTools(tools, false)
+      const converted = convertTools(tools)
       assert.ok(converted)
       assert.equal(converted.length, 1)
       const decl = converted[0]!.functionDeclarations[0]!
       assert.equal(decl.name, 'get_weather')
       assert.equal(decl.description, 'Get current weather')
-      assert.ok(decl.parametersJsonSchema)
-      assert.equal(decl.parameters, undefined)
-      // $schema should be stripped
-      assert.equal((decl.parametersJsonSchema as Record<string, unknown>).$schema, undefined)
+      assert.ok(decl.parameters)
+      assert.equal(decl.parametersJsonSchema, undefined)
+      // $schema, additionalProperties, and unsupported JSON Schema keywords should be stripped
+      assert.equal((decl.parameters as Record<string, unknown>).$schema, undefined)
+      assert.equal((decl.parameters as Record<string, unknown>).additionalProperties, undefined)
+      const locProp = ((decl.parameters as Record<string, unknown>).properties as Record<string, Record<string, unknown>>).location!
+      assert.equal(locProp.type, 'string')
+      assert.equal(locProp.minLength, undefined)
     })
 
     it('convertTools handles Claude/GPT-OSS with legacy parameters and allowlist', () => {
@@ -120,13 +125,12 @@ describe('M2: Converters & Sanitizer', () => {
       const envGptOss = antigravityRequestEnvelope(wireGptOss, isClaudeGptOss)
       assert.equal(envGptOss.labels.used_claude, 'false')
 
-      // Gemini wireModel -> modern schema
+      // Gemini wireModel -> sanitized parameters (same agy 1.3.5 wire contract)
       const wireGemini = getAntigravityRequestModelId('gemini-3.7-flash', 'high')
       const isClaudeGemini = wireGemini.startsWith('claude-')
-      const isGptOssGemini = wireGemini.startsWith('gpt-oss-')
-      const convertedGemini = convertTools(tools, isClaudeGemini || isGptOssGemini)
-      assert.ok(convertedGemini?.[0]?.functionDeclarations[0]?.parametersJsonSchema)
-      assert.equal(convertedGemini?.[0]?.functionDeclarations[0]?.parameters, undefined)
+      const convertedGemini = convertTools(tools)
+      assert.ok(convertedGemini?.[0]?.functionDeclarations[0]?.parameters)
+      assert.equal(convertedGemini?.[0]?.functionDeclarations[0]?.parametersJsonSchema, undefined)
 
       const envGemini = antigravityRequestEnvelope(wireGemini, isClaudeGemini)
       assert.equal(envGemini.labels.used_claude, 'false')

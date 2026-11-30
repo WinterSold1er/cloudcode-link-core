@@ -18,8 +18,17 @@ import {
 } from './types/pool-types.ts'
 import type { AccountPoolManager } from './pool.ts'
 import { AGY_ENDPOINTS, OAUTH_USERINFO_URL, refreshTokens } from './oauth.ts'
-import { agyFetch } from './net.ts'
-import { AGY_CLI_VERSION, ensureProject, getProjectResolution, stableProjectId, type ProjectResolution } from './client.ts'
+import {
+  agyFetch,
+  AGY_CLI_CHANGELIST,
+  agyCliVersion,
+  agyUserAgent,
+  buildAgyCliUserAgent,
+  resolveClientPlatform,
+} from './net.ts'
+import { ensureProject, getProjectResolution, stableProjectId, type ProjectResolution } from './client.ts'
+
+export { AGY_CLI_CHANGELIST, agyCliVersion, agyUserAgent, buildAgyCliUserAgent, resolveClientPlatform } from './net.ts'
 
 export function mergeFallbackFamilyQuota(
   prev: FamilyQuotaInfo | undefined,
@@ -63,59 +72,6 @@ export function detectEmailFromAgyLogs(homeDir: string): string | undefined {
   return undefined
 }
 
-
-export function resolveClientPlatform(): { osType: string; arch: string } {
-  const osType = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux'
-  const arch = process.arch === 'x64' ? 'amd64' : process.arch === 'arm64' ? 'arm64' : process.arch
-  return { osType, arch }
-}
-
-/**
- * `cl=` changelist carried by agy 1.3.5 on the wire. The CLI converts a config string with
- * strconv.Atoi before formatting it (ops/relink/t2-binary-findings.md #10), so the number is
- * not a literal in the binary; the value below is the one observed byte-for-byte in the
- * official traffic dump (ops/relink/t2-traffic-findings.md #2.2: `…081540Z-2.req.txt:5`,
- * `…081812Z-35.req.txt:15`). `ANTIGRAVITY_CLI_CL` overrides it when a different agy build
- * reports a different changelist.
- */
-export const AGY_CLI_CHANGELIST = 998863838
-
-/** CLI version segment of the User-Agent: the shared AGY_CLI_VERSION from client.ts, with the
- *  same `ANTIGRAVITY_CLI_VERSION` knob client.ts already honours, so quota and generation
- *  cannot drift to two different identities. */
-export function agyCliVersion(): string {
-  return process.env.ANTIGRAVITY_CLI_VERSION?.trim() || AGY_CLI_VERSION
-}
-
-function agyCliChangelist(): number {
-  const raw = process.env.ANTIGRAVITY_CLI_CL?.trim()
-  if (!raw) return AGY_CLI_CHANGELIST
-  const parsed = Number.parseInt(raw, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : AGY_CLI_CHANGELIST
-}
-
-export function buildAgyCliUserAgent(version = AGY_CLI_VERSION): string {
-  const { osType, arch } = resolveClientPlatform()
-  return `antigravity/cli/${version} (aidev_client; os_type=${osType}; arch=${arch}; cl=${agyCliChangelist()}; auth_method=consumer)`
-}
-
-/**
- * User-Agent for every codeassist RPC this service makes, including the two query RPCs
- * (`v1internal:fetchAvailableModels`, `v1internal:retrieveUserQuotaSummary`).
- *
- * The traffic dump proves agy 1.3.5 uses one single identity for all of them: the quota
- * summary request sends the same full CLI string as generation
- * (ops/relink/t2-contract-diff.md #29: "UA 与生成同一个全串";
- * ops/relink/t2-traffic-findings.md #2.2). The previously separate
- * `antigravity/1.1.15 linux/amd64` quota identity has no evidence anywhere in the
- * reverse-engineering artifacts and is gone.
- * `ANTIGRAVITY_USER_AGENT` overrides the whole string for a different agy build.
- */
-export function agyUserAgent(version = agyCliVersion()): string {
-  const override = process.env.ANTIGRAVITY_USER_AGENT?.trim()
-  if (override) return override
-  return buildAgyCliUserAgent(version)
-}
 
 /**
  * Body shared by the two project-scoped query RPCs.
@@ -487,6 +443,14 @@ export class QuotaService {
 
   private readonly pool: AccountPoolManager
   private readonly refreshLocks = new Map<string, Promise<string | null>>()
+
+  /**
+   * Effective proxy for an account: per-account override -> pool-level default -> `undefined`
+   * (which lets `agyFetch` fall back to the `http_proxy` / `https_proxy` environment).
+   */
+  private proxyFor(account: ManagedAccount | undefined | null): string | undefined {
+    return this.pool.proxyFor(account)
+  }
   public lastEndpointErrors: string[] = []
   public lastQuotaEndpointErrors: string[] = []
   /** Project resolution behind the last fetchQuotaSummary / fetchAvailableModels call.
@@ -626,7 +590,7 @@ export class QuotaService {
 
       const refreshPromise = (async () => {
         try {
-          const refreshed = await this.doRefreshToken(tok.refreshToken!, account.proxyUrl)
+          const refreshed = await this.doRefreshToken(tok.refreshToken!, this.proxyFor(account))
           if (refreshed?.access_token) {
             this.persistRefreshedToken(account, {
               access_token: refreshed.access_token,
@@ -655,10 +619,17 @@ export class QuotaService {
     return tok.accessToken || null
   }
 
-  async fetchUserInfo(accessToken: string, proxyUrl?: string): Promise<{ email?: string; name?: string } | null> {
+  async fetchUserInfo(
+    accessToken: string,
+    proxyUrl?: string,
+    userinfoUrl: string = OAUTH_USERINFO_URL,
+  ): Promise<{ email?: string; name?: string } | null> {
     try {
-      const res = await agyFetch(OAUTH_USERINFO_URL, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+      const res = await agyFetch(userinfoUrl, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'User-Agent': agyUserAgent(),
+        },
       }, proxyUrl)
       if (res.ok) {
         return (await res.json()) as { email?: string; name?: string }
@@ -811,8 +782,9 @@ export class QuotaService {
           return (await res.json()) as QuotaSummaryResponse
         }
         endpointErrors.push(`${endpoint} returned ${res.status}`)
+        void res.body?.cancel().catch(() => {})
         if (res.status === 401 || res.status === 403) {
-          continue
+          break
         }
       } catch (err) {
         endpointErrors.push(`${endpoint} error: ${err instanceof Error ? err.message : String(err)}`)
@@ -855,8 +827,9 @@ export class QuotaService {
           return (await res.json()) as DiscoveredModelsResponse
         }
         endpointErrors.push(`${endpoint} returned ${res.status}`)
+        void res.body?.cancel().catch(() => {})
         if (res.status === 401 || res.status === 403) {
-          continue
+          break
         }
       } catch (err) {
         endpointErrors.push(`${endpoint} error: ${err instanceof Error ? err.message : String(err)}`)
@@ -1086,7 +1059,7 @@ export class QuotaService {
       const accessToken = await this.getValidAccessToken(acc)
       if (!accessToken) return { res: null, error: 'Failed to acquire valid access token' }
       try {
-        const res = await this.fetchAvailableModels(accessToken, acc.proxyUrl, this.requestContextFor(acc))
+        const res = await this.fetchAvailableModels(accessToken, this.proxyFor(acc), this.requestContextFor(acc))
         if (!res) {
           // An account whose project could not be resolved never reached an endpoint; filing it
           // as an endpoint failure would point the next reader at the wrong layer.
@@ -1216,7 +1189,7 @@ export class QuotaService {
     const isLightweight = Boolean(options?.lightweight || options?.summaryOnly)
 
     if (force && !isLightweight) {
-      const info = await this.fetchUserInfo(accessToken, account.proxyUrl)
+      const info = await this.fetchUserInfo(accessToken, this.proxyFor(account))
       if (info?.email) email = info.email
     }
 
@@ -1230,26 +1203,26 @@ export class QuotaService {
     let discovered: DiscoveredModelsResponse | null = null
 
     if (options?.summaryOnly) {
-      summary = await this.fetchQuotaSummary(accessToken, account.proxyUrl, queryContext)
+      summary = await this.fetchQuotaSummary(accessToken, this.proxyFor(account), queryContext)
       const hasGoogleInSummary = summary?.groups?.some((g) => {
         const dName = (g.displayName || '').toLowerCase()
         const desc = (g.description || '').toLowerCase()
         return dName.includes('gemini') || desc.includes('gemini')
       })
       if (!hasGoogleInSummary) {
-        discovered = await this.fetchAvailableModels(accessToken, account.proxyUrl, queryContext)
+        discovered = await this.fetchAvailableModels(accessToken, this.proxyFor(account), queryContext)
       }
     } else {
       const [sum, disc] = await Promise.all([
-        this.fetchQuotaSummary(accessToken, account.proxyUrl, queryContext),
-        this.fetchAvailableModels(accessToken, account.proxyUrl, queryContext),
+        this.fetchQuotaSummary(accessToken, this.proxyFor(account), queryContext),
+        this.fetchAvailableModels(accessToken, this.proxyFor(account), queryContext),
       ])
       summary = sum
       discovered = disc
     }
 
     if (!email && !isLightweight) {
-      const info = await this.fetchUserInfo(accessToken, account.proxyUrl)
+      const info = await this.fetchUserInfo(accessToken, this.proxyFor(account))
       if (info?.email) email = info.email
     }
 
@@ -1262,7 +1235,6 @@ export class QuotaService {
     }
 
     const familyQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {}
-    const summaryFamilies = new Set<ModelFamily>()
 
     if (summary && Array.isArray(summary.groups)) {
       for (const group of summary.groups) {
@@ -1294,7 +1266,6 @@ export class QuotaService {
         }
 
         for (const fam of targetFamilies) {
-          summaryFamilies.add(fam)
           const prev = familyQuotas[fam]
           familyQuotas[fam] = {
             remainingFraction: fiveHourFrac !== undefined ? fiveHourFrac : prev?.remainingFraction,
@@ -1332,11 +1303,11 @@ export class QuotaService {
             resetTime,
             updatedAt: now,
           })
-        } else if (!summaryFamilies.has(fam) || familyQuotas[fam]!.remainingFraction === undefined) {
-          const curRemaining = familyQuotas[fam]!.remainingFraction ?? 1
-          if (remaining < curRemaining) {
+        } else {
+          const curRemaining = familyQuotas[fam]!.remainingFraction
+          if (curRemaining === undefined || remaining < curRemaining) {
             familyQuotas[fam]!.remainingFraction = remaining
-            familyQuotas[fam]!.resetTime = resetTime
+            familyQuotas[fam]!.resetTime = resetTime ?? familyQuotas[fam]!.resetTime
           } else if (remaining === curRemaining) {
             if (resetTime && (!familyQuotas[fam]!.resetTime || Date.parse(resetTime) > Date.parse(familyQuotas[fam]!.resetTime!))) {
               familyQuotas[fam]!.resetTime = resetTime

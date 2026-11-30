@@ -118,8 +118,8 @@ export function defaultConfig(): CoreConfig {
 }
 
 export const DEFAULT_ENDPOINT_CANDIDATES: readonly string[] = [
-  'https://cloudcode-pa.googleapis.com',
   'https://daily-cloudcode-pa.googleapis.com',
+  'https://cloudcode-pa.googleapis.com',
   'https://daily-cloudcode-pa.sandbox.googleapis.com',
 ]
 

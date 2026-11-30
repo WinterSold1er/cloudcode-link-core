@@ -533,7 +533,12 @@ function decodeExt1003Candidate(reader: ProtobufReader): {
     }
   }
 
-  const fullText = f7Text && f7Text.length > 0 ? f7Text : f2Text
+  const fullText =
+    f2Text !== undefined && f2Text.length > 0
+      ? f2Text
+      : f7Text !== undefined && f7Text.length > 0
+        ? f7Text
+        : f2Text ?? f7Text
   return fullText !== undefined ? { fullText } : {}
 }
 
@@ -545,6 +550,7 @@ function decodeExt1003BardResponse(reader: ProtobufReader): {
   let fullText: string | undefined
   let conversationId: string | undefined
   let responseId: string | undefined
+  let hasPrimaryCandidate = false
 
   while (!reader.isAtEnd()) {
     const tag = reader.readTag()
@@ -552,9 +558,14 @@ function decodeExt1003BardResponse(reader: ProtobufReader): {
     switch (tag.fieldNumber) {
       case 1:
         if (tag.wireType === WIRE_TYPE_LENGTH_DELIMITED) {
-          const cand = decodeExt1003Candidate(reader.readSubReader())
-          if (cand.fullText !== undefined) {
-            fullText = cand.fullText
+          if (!hasPrimaryCandidate) {
+            hasPrimaryCandidate = true
+            const cand = decodeExt1003Candidate(reader.readSubReader())
+            if (cand.fullText !== undefined) {
+              fullText = cand.fullText
+            }
+          } else {
+            reader.skipField(tag.wireType)
           }
         } else {
           reader.skipField(tag.wireType)

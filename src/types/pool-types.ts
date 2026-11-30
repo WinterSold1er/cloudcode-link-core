@@ -39,10 +39,23 @@ export interface FamilyQuotaInfo {
 export interface FamilyCooldownState {
   /** Timestamp when cooldown expires and account becomes available again. */
   cooldownUntil: number
+  /**
+   * Same instant as {@link cooldownUntil}, under the shorter name the status UI reads. Both are
+   * written so neither side has to guess which spelling a given record uses.
+   */
+  until?: number
   /** Reason for cooldown (e.g. "429 Rate Limit", "Quota Exhausted"). */
   reason: string
   /** Consecutive rate-limit failure count (for exponential/tiered backoff). */
   consecutiveFailures: number
+  /**
+   * Strike count that drove the model-quarantine escalation ladder
+   * (5 min -> 10 -> 20 -> capped at 30 min). Written only by `recordModelUnsupported`
+   * entries in {@link ManagedAccount.modelCooldowns}; absent on family-level cooldowns.
+   */
+  strike?: number
+  /** Wall-clock ms when this entry was last written. Absent on entries written before this field existed. */
+  updatedAt?: number
 }
 
 export interface ManagedAccount {
@@ -74,6 +87,16 @@ export interface ManagedAccount {
   cooldowns: Partial<Record<ModelFamily, FamilyCooldownState>>
   /** Cached real-time quota statistics per model family. */
   quotas: Partial<Record<ModelFamily, FamilyQuotaInfo>>
+  /**
+   * Cooldown state tracked per model ID. Two writers share this map:
+   *  - `recordFailure(..., { modelId })` keys the EXACT wire model id (rate limit / quota exhaustion).
+   *  - `recordModelUnsupported` keys the effort-stripped model BASE (`gemini-4-hydrogen-high` ->
+   *    `gemini-4-hydrogen`) and fills `strike` + `updatedAt`, so an upstream 403 for one model is
+   *    remembered across restarts instead of burning 1-2 s on every failover cycle.
+   */
+  modelCooldowns?: Record<string, FamilyCooldownState>
+  /** Cached real-time quota statistics per model ID. */
+  modelQuotas?: Record<string, FamilyQuotaInfo>
 }
 
 export type AccountHealthStatus = 'healthy' | 'cooldown' | 'auth_required' | 'disabled'
@@ -97,10 +120,6 @@ export interface FamilyStatus {
 export function shouldPollAccount(account: ManagedAccount): boolean {
   if (!account.enabled) return false
   if (account.authRequired) return false
-  const now = Date.now()
-  for (const cd of Object.values(account.cooldowns)) {
-    if (cd && cd.cooldownUntil > now) return false
-  }
   return true
 }
 

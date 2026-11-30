@@ -5,9 +5,11 @@ import {
   ensureProject,
   loadCodeAssist,
   clearProjectCache,
+  defaultProjectId,
   stableProjectId,
   extractProjectId,
   antigravityHeaders,
+  DEFAULT_CLI_PROJECT_ID,
 } from '../src/client.ts'
 import { AccountPoolManager } from '../src/pool.ts'
 import { QuotaService } from '../src/quota.ts'
@@ -151,10 +153,12 @@ describe('M1: Core Client & Auth', () => {
     }
   })
 
-  it('ensureProject falls back to deterministic project id when endpoints fail', async () => {
+  it('ensureProject falls back to default-cli-project (never sha1 UUID) when endpoints fail', async () => {
     const badEndpoint = 'http://127.0.0.1:59999'
     const proj = await ensureProject('token-fail', 'user@example.com', undefined, [badEndpoint])
-    assert.equal(proj, stableProjectId('user@example.com'))
+    assert.equal(proj, DEFAULT_CLI_PROJECT_ID)
+    assert.equal(proj, defaultProjectId('user@example.com'))
+    assert.notEqual(proj, stableProjectId('user@example.com'))
   })
 
   it('loadCodeAssist bypassCache flag bypasses in-memory projectCache', async () => {

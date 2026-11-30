@@ -69,15 +69,19 @@ describe('6 Root Causes of Cache Misses Fixes (FR-01 to FR-06, AC-01 to AC-06)',
       assert.equal(step2.trajectoryId, step3.trajectoryId, 'trajectoryId must remain constant in session')
     })
 
-    it('antigravityRequestEnvelope reflects constant trajectoryId and incrementing last_step_index', () => {
+    it('antigravityRequestEnvelope reflects constant trajectoryId and 0-based incrementing last_step_index', () => {
       const traj = '12345678-1234-1234-1234-123456789abc'
       const envStep1 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 1 })
       const envStep2 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 2 })
 
       assert.equal(envStep1.labels.trajectory_id, traj)
       assert.equal(envStep2.labels.trajectory_id, traj)
-      assert.equal(envStep1.labels.last_step_index, '1')
-      assert.equal(envStep2.labels.last_step_index, '2')
+      assert.notEqual(envStep1.labels.cascade_id, traj)
+      assert.notEqual(envStep2.labels.cascade_id, traj)
+      assert.equal(envStep1.labels.last_step_index, '0')
+      assert.equal(envStep2.labels.last_step_index, '1')
+      assert.equal(envStep1.labels.request_id, `${traj}-0`)
+      assert.equal(envStep2.labels.request_id, `${traj}-1`)
     })
   })
 
@@ -157,17 +161,18 @@ describe('6 Root Causes of Cache Misses Fixes (FR-01 to FR-06, AC-01 to AC-06)',
   describe('FR-04 / AC-04: requestId Determinism without Timestamp Jitter', () => {
     it('antigravityRequestEnvelope creates deterministic requestId without Date.now() timestamp', () => {
       const traj = 'stable-traj-uuid'
-      const env1 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 1, now: () => 1794817091999 })
-      const env2 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, step: 1, now: () => 1794817091999 })
+      const cascade = 'stable-cascade-uuid'
+      const env1 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, cascadeId: cascade, step: 1, now: () => 1794817091999 })
+      const env2 = antigravityRequestEnvelope('gemini-3.7-flash', false, { trajectoryId: traj, cascadeId: cascade, step: 1, now: () => 1794817091999 })
 
-      assert.equal(env1.requestId, `agent/${traj}/1794817091999/${traj}/1`)
+      assert.equal(env1.requestId, `agent/${cascade}/1794817091999/${traj}/1`)
       assert.equal(env1.requestId, env2.requestId, 'requestId must be identical for same trajectory and step')
       assert.ok(!env1.requestId.includes(String(Date.now())), 'requestId must not contain dynamic timestamp')
     })
   })
 
-  describe('FR-05 / AC-05: systemInstruction Strips role: user for Standard Preheating', () => {
-    it('AgyAdapter streams request with systemInstruction stripped of role: user and deterministic envelope', async () => {
+  describe('FR-05 / AC-05: systemInstruction Includes role: user Matching agy 1.3.5', () => {
+    it('AgyAdapter streams request with systemInstruction.role user and deterministic envelope', async () => {
       let interceptedBody: any = null
 
       // Create isolated mock server on dynamic port (never touch 3081)
@@ -233,12 +238,12 @@ describe('6 Root Causes of Cache Misses Fixes (FR-01 to FR-06, AC-01 to AC-06)',
         assert.ok(interceptedBody, 'Request body must have reached endpoint')
         const reqObj = interceptedBody.request
 
-        // AC-05 Verification: systemInstruction must NOT contain role: 'user'
+        // AC-05 Verification: systemInstruction carries role: 'user' (matching agy 1.3.5)
         assert.ok(reqObj.systemInstruction, 'systemInstruction must be present')
         assert.equal(
           reqObj.systemInstruction.role,
-          undefined,
-          'systemInstruction.role must be undefined (stripped of role: user for standard preheating)!',
+          'user',
+          'systemInstruction.role must be user (matching agy 1.3.5 wire contract)!',
         )
         assert.deepEqual(reqObj.systemInstruction.parts, [
           { text: 'You are an intelligent caveman developer.' },
@@ -247,16 +252,19 @@ describe('6 Root Causes of Cache Misses Fixes (FR-01 to FR-06, AC-01 to AC-06)',
         // AC-01 Verification: wireSessionId is deterministic FNV-1a
         assert.equal(reqObj.sessionId, fnv1a64Signed('test-session-dsh-999'))
 
-        // AC-02 Verification: trajectory_id and last_step_index
+        // AC-02 Verification: cascade_id !== trajectory_id and 0-based last_step_index
         assert.ok(reqObj.labels.trajectory_id)
-        assert.equal(reqObj.labels.last_step_index, '1')
+        assert.ok(reqObj.labels.cascade_id)
+        assert.notEqual(reqObj.labels.cascade_id, reqObj.labels.trajectory_id)
+        assert.equal(reqObj.labels.last_step_index, '0')
+        assert.equal(reqObj.labels.request_id, `${reqObj.labels.trajectory_id}-0`)
 
         // AC-04 Verification: requestId matches agent/<cascade_id>/<epoch_ms>/<trajectory_id>/<step>.
         // This path goes through AgyAdapter, which owns its own clock, so the 13-digit epoch
         // segment is asserted by shape instead of a pinned value.
         assert.match(
           interceptedBody.requestId,
-          new RegExp('^agent/' + reqObj.labels.trajectory_id + '/[0-9]{13}/' + reqObj.labels.trajectory_id + '/1$'),
+          new RegExp('^agent/' + reqObj.labels.cascade_id + '/[0-9]{13}/' + reqObj.labels.trajectory_id + '/1$'),
         )
         assert.equal(interceptedBody.requestType, 'agent')
         assert.equal(interceptedBody.userAgent, 'antigravity')

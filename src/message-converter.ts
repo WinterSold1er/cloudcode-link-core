@@ -91,7 +91,7 @@ export interface ConvertOptions {
 /** The CloudCode request shape derived from one DSH message list. */
 export interface WireProjection {
   contents: GeminiContent[]
-  systemInstruction?: { parts: GeminiTextPart[] }
+  systemInstruction?: { role: 'user'; parts: GeminiTextPart[] }
   /** Every input that could not be represented exactly, in encounter order. */
   warnings: string[]
 }
@@ -614,7 +614,9 @@ export async function convertRequest(
 
   return {
     contents: sanitizeTopology(contents, warnings),
-    ...(systemTexts.length ? { systemInstruction: { parts: systemTexts.map((text) => ({ text })) } } : {}),
+    ...(systemTexts.length
+      ? { systemInstruction: { role: 'user', parts: systemTexts.map((text) => ({ text })) } }
+      : {}),
     warnings: aggregateWarnings(warnings),
   }
 }

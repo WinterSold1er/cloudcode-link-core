@@ -311,3 +311,139 @@ test('the account is read-only: no mutation, and no returned object aliases the 
   // description is an internal tooltip field and is not part of the public contract.
   assert.equal('description' in (family.quota ?? {}), false)
 })
+
+test('active family cooldown zeroes remainingFraction and marks family and its models unavailable', () => {
+  const now = 1_700_000_000_000
+  const until = now + 60_000
+  const account = makeAccount({
+    cooldowns: {
+      google: { cooldownUntil: until, reason: '429 Rate Limit', consecutiveFailures: 1 },
+      anthropic: { cooldownUntil: now - 1_000, reason: 'expired', consecutiveFailures: 1 },
+    },
+    quotas: {
+      google: {
+        remainingFraction: 0.95,
+        updatedAt: 100,
+        models: [
+          { modelId: 'gemini-3-flash', remainingFraction: 0.95 },
+          { modelId: 'gemini-3-pro', remainingFraction: 0.8 },
+        ],
+      },
+      anthropic: {
+        remainingFraction: 0.85,
+        updatedAt: 100,
+        models: [{ modelId: 'claude-sonnet-4-5-20250929', remainingFraction: 0.85 }],
+      },
+    },
+  })
+
+  const catalog = describeAccountModels(account, undefined, now)
+  const google = catalog.familyModels.find((f) => f.family === 'google')
+  const anthropic = catalog.familyModels.find((f) => f.family === 'anthropic')
+
+  assert.ok(google && anthropic)
+  assert.equal(google.quota?.remainingFraction, 0)
+  assert.equal(google.quota?.rateLimitedUntil, until)
+  assert.equal(google.quota?.available, false)
+  for (const m of google.models) {
+    assert.equal(m.remainingFraction, 0)
+    assert.equal(m.rateLimitedUntil, until)
+    assert.equal(m.available, false)
+  }
+
+  // Expired cooldown on anthropic must not block it.
+  assert.equal(anthropic.quota?.remainingFraction, 0.85)
+  assert.equal('rateLimitedUntil' in (anthropic.quota ?? {}), false)
+  assert.equal('available' in (anthropic.quota ?? {}), false)
+  assert.equal(anthropic.models[0]?.remainingFraction, 0.85)
+  assert.equal('available' in (anthropic.models[0] ?? {}), false)
+})
+
+test('active model cooldown blocks only that model without blocking sibling models or family', () => {
+  const now = 1_700_000_000_000
+  const until = now + 120_000
+  const account = makeAccount({
+    modelCooldowns: {
+      'gemini-3-pro': { cooldownUntil: until, reason: '429 Rate Limit', consecutiveFailures: 2 },
+      'gemini-3-flash': { cooldownUntil: now - 500, reason: 'expired', consecutiveFailures: 1 },
+    },
+    quotas: {
+      google: {
+        remainingFraction: 0.95,
+        updatedAt: 100,
+        models: [
+          { modelId: 'gemini-3-flash', remainingFraction: 0.95 },
+          { modelId: 'gemini-3-pro', remainingFraction: 0.95 },
+        ],
+      },
+    },
+  })
+
+  const catalog = describeAccountModels(account, undefined, now)
+  const google = catalog.familyModels.find((f) => f.family === 'google')
+  assert.ok(google)
+  assert.equal(google.quota?.remainingFraction, 0.95)
+  assert.equal('available' in (google.quota ?? {}), false)
+
+  const flash = google.models.find((m) => m.id === 'gemini-3-flash')
+  const pro = google.models.find((m) => m.id === 'gemini-3-pro')
+  assert.ok(flash && pro)
+
+  assert.equal(flash.remainingFraction, 0.95)
+  assert.equal('available' in flash, false)
+  assert.equal('rateLimitedUntil' in flash, false)
+
+  assert.equal(pro.remainingFraction, 0)
+  assert.equal(pro.rateLimitedUntil, until)
+  assert.equal(pro.available, false)
+})
+
+test('modelQuotas exhaustion and family quota exhaustion override stale model fractions', () => {
+  const now = 1_700_000_000_000
+  const account = makeAccount({
+    quotas: {
+      google: {
+        remainingFraction: 0.95,
+        updatedAt: 100,
+        models: [
+          { modelId: 'gemini-3-flash', remainingFraction: 0.95 },
+          { modelId: 'gemini-3-pro', remainingFraction: 0.95, resetTime: '2026-11-20T10:00:00Z' },
+        ],
+      },
+      anthropic: {
+        remainingFraction: 0,
+        resetTime: '2026-11-20T15:00:00Z',
+        updatedAt: 100,
+        models: [{ modelId: 'claude-sonnet-4-5-20250929', remainingFraction: 0.95 }],
+      },
+    },
+    modelQuotas: {
+      'gemini-3-pro': {
+        remainingFraction: 0,
+        resetTime: '2026-11-20T14:00:00Z',
+        updatedAt: 200,
+      },
+    },
+  })
+
+  const catalog = describeAccountModels(account, undefined, now)
+  const google = catalog.familyModels.find((f) => f.family === 'google')
+  const anthropic = catalog.familyModels.find((f) => f.family === 'anthropic')
+  assert.ok(google && anthropic)
+
+  const flash = google.models.find((m) => m.id === 'gemini-3-flash')
+  const pro = google.models.find((m) => m.id === 'gemini-3-pro')
+  assert.ok(flash && pro)
+
+  assert.equal(flash.remainingFraction, 0.95)
+  assert.equal('available' in flash, false)
+
+  assert.equal(pro.remainingFraction, 0)
+  assert.equal(pro.resetTime, '2026-11-20T14:00:00Z')
+  assert.equal(pro.available, false)
+
+  assert.equal(anthropic.quota?.remainingFraction, 0)
+  assert.equal(anthropic.quota?.available, false)
+  assert.equal(anthropic.models[0]?.remainingFraction, 0)
+  assert.equal(anthropic.models[0]?.available, false)
+})

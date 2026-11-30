@@ -3,8 +3,8 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
-import { execFile } from 'node:child_process'
-import { agyFetch } from './net.ts'
+import { spawn } from 'node:child_process'
+import { agyFetch, agyUserAgent } from './net.ts'
 
 export const AGY_PUBLIC_CLIENT_ID =
   ['1071006060591', 'tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'].join('-')
@@ -216,12 +216,19 @@ interface TokenEndpointPayload {
   error_description?: string
 }
 
-async function postTokenForm(fields: Record<string, string>, proxyUrl?: string): Promise<TokenEndpointPayload> {
+async function postTokenForm(
+  fields: Record<string, string>,
+  proxyUrl?: string,
+  tokenUrl: string = OAUTH_TOKEN_URL,
+): Promise<TokenEndpointPayload> {
   const { clientId, clientSecret } = resolveClientCredentials()
   const body = new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...fields })
-  const res = await agyFetch(OAUTH_TOKEN_URL, {
+  const res = await agyFetch(tokenUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': agyUserAgent(),
+    },
     body: body.toString(),
   }, proxyUrl)
   const payload = (await res.json().catch(() => ({}))) as TokenEndpointPayload
@@ -252,14 +259,20 @@ export function toTokenSet(payload: TokenEndpointPayload, refreshTokenFallback?:
 }
 
 /** Exchange an authorization code for tokens (PKCE-verified). */
-export async function exchangeCode(code: string, verifier: string, proxyUrl?: string, redirectUri: string = OAUTH_REDIRECT_URI): Promise<TokenSet> {
+export async function exchangeCode(
+  code: string,
+  verifier: string,
+  proxyUrl?: string,
+  redirectUri: string = OAUTH_REDIRECT_URI,
+  tokenUrl: string = OAUTH_TOKEN_URL,
+): Promise<TokenSet> {
   const tokens = toTokenSet(
     await postTokenForm({
       grant_type: 'authorization_code',
       code: code.trim(),
       redirect_uri: redirectUri,
       code_verifier: verifier,
-    }, proxyUrl),
+    }, proxyUrl, tokenUrl),
   )
   // Only a scope Google actually echoed is recorded. A code-exchange response without `scope`
   // leaves the grant unrecorded, and an unrecorded grant is precisely the case needsReauth judges
@@ -278,18 +291,29 @@ export async function exchangeCode(code: string, verifier: string, proxyUrl?: st
  * them. Callers keep the recorded grant (or use `needsReauth`) instead of assuming a
  * refreshed token gained anything.
  */
-export async function refreshTokens(refreshToken: string, proxyUrl?: string): Promise<TokenSet> {
+export async function refreshTokens(
+  refreshToken: string,
+  proxyUrl?: string,
+  tokenUrl: string = OAUTH_TOKEN_URL,
+): Promise<TokenSet> {
   return toTokenSet(
-    await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl),
+    await postTokenForm({ grant_type: 'refresh_token', refresh_token: refreshToken }, proxyUrl, tokenUrl),
     refreshToken,
   )
 }
 
 /** Fetch the account email for a valid access token (best effort). */
-export async function fetchUserEmail(accessToken: string, proxyUrl?: string): Promise<string | undefined> {
+export async function fetchUserEmail(
+  accessToken: string,
+  proxyUrl?: string,
+  userinfoUrl: string = OAUTH_USERINFO_URL,
+): Promise<string | undefined> {
   try {
-    const res = await agyFetch(OAUTH_USERINFO_URL, {
-      headers: { Authorization: `Bearer ${accessToken}` },
+    const res = await agyFetch(userinfoUrl, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'User-Agent': agyUserAgent(),
+      },
     }, proxyUrl)
     if (!res.ok) return undefined
     const info = (await res.json()) as { email?: string }
@@ -445,23 +469,76 @@ export function startCallbackListener(options: { port?: number; timeoutMs?: numb
   }
 }
 
-export function openBrowser(url: string): Promise<boolean> {
+export const OPEN_BROWSER_TIMEOUT_MS = 1500
+
+export interface OpenBrowserOptions {
+  timeoutMs?: number
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  command?: { cmd: string; args: string[]; windowsVerbatimArguments?: boolean }
+}
+
+export function resolveBrowserCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): { cmd: string; args: string[]; windowsVerbatimArguments?: boolean } | null {
+  if (!/^https?:\/\//i.test(url)) return null
+  if (platform === 'darwin') {
+    return { cmd: 'open', args: [url] }
+  }
+  if (platform === 'win32') {
+    return {
+      cmd: 'cmd.exe',
+      args: ['/d', '/s', '/c', `start "" "${url}"`],
+      windowsVerbatimArguments: true,
+    }
+  }
+  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+    return null
+  }
+  return { cmd: 'xdg-open', args: [url] }
+}
+
+export function openBrowser(url: string, options: OpenBrowserOptions = {}): Promise<boolean> {
+  const spec = options.command ?? resolveBrowserCommand(url, options.platform, options.env)
+  if (!spec) return Promise.resolve(false)
+
+  const timeoutMs = options.timeoutMs ?? OPEN_BROWSER_TIMEOUT_MS
+
   return new Promise((resolve) => {
-    try {
-      if (process.platform === 'darwin') {
-        execFile('open', [url], (err) => resolve(!err))
-      } else if (process.platform === 'win32') {
-        execFile(
-          'cmd.exe',
-          ['/d', '/s', '/c', `start "" "${url}"`],
-          { windowsVerbatimArguments: true },
-          (err) => resolve(!err),
-        )
-      } else {
-        execFile('xdg-open', [url], (err) => resolve(!err))
+    let settled = false
+    let timer: NodeJS.Timeout | null = null
+    const finish = (opened: boolean) => {
+      if (settled) return
+      settled = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
       }
+      resolve(opened)
+    }
+
+    try {
+      const child = spawn(spec.cmd, spec.args, {
+        detached: true,
+        stdio: 'ignore',
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      })
+      child.unref()
+
+      timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {}
+        finish(false)
+      }, timeoutMs)
+      timer.unref?.()
+
+      child.once('error', () => finish(false))
+      child.once('exit', (code) => finish(code === 0))
     } catch {
-      resolve(false)
+      finish(false)
     }
   })
 }

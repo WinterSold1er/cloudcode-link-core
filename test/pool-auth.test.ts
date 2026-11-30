@@ -6,7 +6,13 @@ import { join } from 'node:path'
 import { AccountPoolManager } from '../src/pool.ts'
 import { PoolAuthFlow } from '../src/pool-auth.ts'
 import { QuotaService } from '../src/quota.ts'
-import { resolveClientCredentials, AGY_PUBLIC_CLIENT_SECRET, OAUTH_REDIRECT_URI } from '../src/oauth.ts'
+import {
+  resolveClientCredentials,
+  AGY_PUBLIC_CLIENT_SECRET,
+  OAUTH_REDIRECT_URI,
+  openBrowser,
+  resolveBrowserCommand,
+} from '../src/oauth.ts'
 
 /**
  * Ask the OS for a currently free TCP port. The OAuth callback listener binds a
@@ -44,6 +50,8 @@ test('PoolAuthFlow begin produces a PKCE authorize URL and auto mode', async () 
   assert.equal(st.mode, 'auto')
   assert.equal(st.browserOpened, true)
   assert.ok(st.url?.includes('accounts.google.com'))
+  assert.equal(st.authUrl, st.url)
+  assert.equal(flow.status().authUrl, st.url)
   assert.ok(st.url?.includes('code_challenge='))
   assert.ok(st.url?.includes('code_challenge_method=S256'))
   assert.ok(st.url?.includes(`redirect_uri=http%3A%2F%2Flocalhost%3A${port}`))
@@ -126,4 +134,126 @@ test('resolveClientCredentials returns valid public clientSecret format without 
   assert.equal(hyphenCount, 1)
   assert.equal(creds.clientSecret.length, 35)
   assert.equal(AGY_PUBLIC_CLIENT_SECRET, creds.clientSecret)
+})
+
+test('PoolAuthFlow exposes authUrl before openBrowser finishes and bounds hanging openBrowser', async () => {
+  const { pool, quota } = fixture()
+  const port = await freePort()
+  let flow!: PoolAuthFlow
+  let statusDuringOpen: ReturnType<PoolAuthFlow['status']> | undefined
+  flow = new PoolAuthFlow(pool, quota, () => {}, {
+    callbackPort: port,
+    openBrowserTimeoutMs: 80,
+    openBrowser: () => {
+      statusDuringOpen = flow.status()
+      return new Promise<boolean>(() => {})
+    },
+  })
+
+  const startedAt = Date.now()
+  const st = await flow.begin('hang-test')
+  const elapsedMs = Date.now() - startedAt
+
+  try {
+    assert.ok(statusDuringOpen, 'openBrowser should be invoked')
+    assert.equal(statusDuringOpen.phase, 'waiting')
+    assert.equal(statusDuringOpen.authUrl, st.authUrl)
+    assert.equal(statusDuringOpen.url, st.url)
+    assert.equal(st.ok, true)
+    assert.equal(st.phase, 'waiting')
+    assert.equal(st.browserOpened, false)
+    assert.ok(st.authUrl?.startsWith('https://accounts.google.com/'))
+    assert.equal(st.authUrl, st.url)
+    assert.equal(flow.status().authUrl, st.authUrl)
+    assert.ok(elapsedMs < 2000, `begin() should not hang on openBrowser (took ${elapsedMs}ms)`)
+  } finally {
+    await flow.cancel()
+  }
+  assert.deepEqual(flow.status(), { phase: 'idle' })
+})
+
+test('PoolAuthFlow degrades cleanly when openBrowser throws and clears authUrl on cancel', async () => {
+  const { pool, quota } = fixture()
+  const port = await freePort()
+  const flow = new PoolAuthFlow(pool, quota, () => {}, {
+    callbackPort: port,
+    openBrowser: async () => {
+      throw new Error('xdg-open missing')
+    },
+  })
+
+  const st = await flow.begin('throw-test')
+  try {
+    assert.equal(st.ok, true)
+    assert.equal(st.phase, 'waiting')
+    assert.equal(st.browserOpened, false)
+    assert.ok(st.authUrl?.includes('accounts.google.com'))
+    assert.equal(flow.status().authUrl, st.authUrl)
+  } finally {
+    await flow.cancel()
+  }
+  assert.equal(flow.status().phase, 'idle')
+  assert.equal(flow.status().authUrl, undefined)
+  assert.equal(flow.status().url, undefined)
+})
+
+test('PoolAuthFlow serializes concurrent begin() calls without leaking staging or stale authUrl', async () => {
+  const { dir, pool, quota } = fixture()
+  const port = await freePort()
+  const flow = new PoolAuthFlow(pool, quota, () => {}, {
+    callbackPort: port,
+    openBrowser: async () => false,
+  })
+
+  const [first, second] = await Promise.all([flow.begin('first'), flow.begin('second')])
+  try {
+    assert.equal(first.ok, true)
+    assert.equal(second.ok, true)
+    assert.equal(second.mode, 'auto')
+    assert.equal(second.alias, 'second')
+    assert.equal(flow.status().authUrl, second.authUrl)
+    const { readdirSync } = await import('node:fs')
+    const stagingDirs = readdirSync(dir).filter((e) => e.startsWith('staging_'))
+    assert.equal(stagingDirs.length, 1)
+  } finally {
+    await flow.cancel()
+  }
+})
+
+test('openBrowser fails fast headless, handles exit codes, and bounds hanging launcher', async () => {
+  assert.equal(resolveBrowserCommand('https://accounts.google.com/o/oauth2/v2/auth', 'linux', {}), null)
+  assert.deepEqual(resolveBrowserCommand('https://accounts.google.com/o/oauth2/v2/auth', 'linux', { DISPLAY: ':0' }), {
+    cmd: 'xdg-open',
+    args: ['https://accounts.google.com/o/oauth2/v2/auth'],
+  })
+  assert.equal(resolveBrowserCommand('not-a-url', 'darwin', {}), null)
+
+  assert.equal(await openBrowser('https://accounts.google.com/o/oauth2/v2/auth', { platform: 'linux', env: {} }), false)
+
+  const ok = await openBrowser('https://accounts.google.com/o/oauth2/v2/auth', {
+    command: { cmd: process.execPath, args: ['-e', 'process.exit(0)'] },
+    timeoutMs: 500,
+  })
+  assert.equal(ok, true)
+
+  const failed = await openBrowser('https://accounts.google.com/o/oauth2/v2/auth', {
+    command: { cmd: process.execPath, args: ['-e', 'process.exit(1)'] },
+    timeoutMs: 500,
+  })
+  assert.equal(failed, false)
+
+  const missing = await openBrowser('https://accounts.google.com/o/oauth2/v2/auth', {
+    command: { cmd: '/nonexistent-binary-cloudcode-test', args: [] },
+    timeoutMs: 500,
+  })
+  assert.equal(missing, false)
+
+  const t0 = Date.now()
+  const hung = await openBrowser('https://accounts.google.com/o/oauth2/v2/auth', {
+    command: { cmd: process.execPath, args: ['-e', 'setTimeout(() => {}, 10_000)'] },
+    timeoutMs: 80,
+  })
+  const elapsed = Date.now() - t0
+  assert.equal(hung, false)
+  assert.ok(elapsed < 1000, `hanging launcher should resolve false quickly (took ${elapsed}ms)`)
 })

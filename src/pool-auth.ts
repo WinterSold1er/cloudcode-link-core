@@ -22,6 +22,7 @@ export interface PoolAuthStatus {
   stagingId?: string
   alias?: string
   url?: string
+  authUrl?: string
   mode?: 'auto' | 'manual'
   browserOpened?: boolean
   message?: string
@@ -41,19 +42,24 @@ interface ActiveFlow {
 }
 
 const DONE_STATUS_TTL_MS = 30_000
+const DEFAULT_OPEN_BROWSER_TIMEOUT_MS = 1500
 
 export interface PoolAuthFlowDeps {
   openBrowser?: (url: string) => Promise<boolean>
   /** Callback port; defaults to the registered OAUTH_CALLBACK_PORT. Isolated listeners (tests) pass their own free port. */
   callbackPort?: number
+  /** Max wait for openBrowser before returning the waiting status with authUrl (default 1500ms). */
+  openBrowserTimeoutMs?: number
 }
 
 export class PoolAuthFlow {
   private flow: ActiveFlow | null = null
   private statusValue: PoolAuthStatus = { phase: 'idle' }
   private doneResetTimer: NodeJS.Timeout | null = null
+  private startQueue: Promise<void> = Promise.resolve()
   private readonly open: (url: string) => Promise<boolean>
   private readonly callbackPort?: number
+  private readonly openBrowserTimeoutMs: number
 
   private readonly pool: AccountPoolManager
   private readonly quota: QuotaService
@@ -70,6 +76,7 @@ export class PoolAuthFlow {
     this.log = log
     this.open = deps.openBrowser ?? openBrowser
     this.callbackPort = deps.callbackPort
+    this.openBrowserTimeoutMs = deps.openBrowserTimeoutMs ?? DEFAULT_OPEN_BROWSER_TIMEOUT_MS
   }
 
   status(): PoolAuthStatus {
@@ -81,11 +88,57 @@ export class PoolAuthFlow {
       clearTimeout(this.doneResetTimer)
       this.doneResetTimer = null
     }
-    this.statusValue = { ...this.statusValue, ...patch }
+    if (patch.phase === 'idle') {
+      this.statusValue = { phase: 'idle' }
+      return
+    }
+    if (patch.phase === 'done' || patch.phase === 'failed') {
+      this.statusValue = {
+        phase: patch.phase,
+        ...(patch.alias !== undefined ? { alias: patch.alias } : {}),
+        ...(patch.message !== undefined ? { message: patch.message } : {}),
+      }
+    } else if (patch.phase === 'waiting' && patch.url !== undefined) {
+      this.statusValue = {
+        ...patch,
+        authUrl: patch.authUrl ?? patch.url,
+      }
+    } else {
+      this.statusValue = { ...this.statusValue, ...patch }
+      if (this.statusValue.url && !this.statusValue.authUrl) {
+        this.statusValue.authUrl = this.statusValue.url
+      }
+    }
     if (patch.phase === 'done') {
       this.doneResetTimer = setTimeout(() => {
         if (this.statusValue.phase === 'done') this.statusValue = { phase: 'idle' }
       }, DONE_STATUS_TTL_MS)
+      this.doneResetTimer.unref?.()
+    }
+  }
+
+  private enqueueStart<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.startQueue.then(fn, fn)
+    this.startQueue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private async tryOpenBrowser(url: string): Promise<boolean> {
+    let timer: NodeJS.Timeout | null = null
+    try {
+      const openPromise = Promise.resolve()
+        .then(() => this.open(url))
+        .catch(() => false)
+      const timeoutPromise = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), this.openBrowserTimeoutMs)
+        timer.unref?.()
+      })
+      return await Promise.race([openPromise, timeoutPromise])
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -113,8 +166,6 @@ export class PoolAuthFlow {
     }
     const mode: 'auto' | 'manual' = listener ? 'auto' : 'manual'
 
-    const browserOpened = await this.open(url)
-
     const active: ActiveFlow = { ...flow, verifier, state, url, mode, listener }
     this.flow = active
     this.setStatus({
@@ -122,13 +173,9 @@ export class PoolAuthFlow {
       stagingId: active.stagingId,
       alias: active.alias,
       url,
+      authUrl: url,
       mode,
-      browserOpened,
-      message: browserOpened
-        ? undefined
-        : '无法自动打开浏览器，请手动打开下方链接',
     })
-    this.log(`pool auth begun (${mode} mode, browserOpened=${browserOpened}${active.primary ? ', primary' : ''})`)
 
     if (listener) {
       void listener.result
@@ -139,17 +186,36 @@ export class PoolAuthFlow {
         })
     }
 
+    const browserOpened = await this.tryOpenBrowser(url)
+    if (this.flow === active && this.statusValue.phase === 'waiting') {
+      this.setStatus({
+        phase: 'waiting',
+        browserOpened,
+        message: browserOpened
+          ? undefined
+          : '无法自动打开浏览器，请手动打开下方链接',
+      })
+    }
+    this.log(`pool auth begun (${mode} mode, browserOpened=${browserOpened}${active.primary ? ', primary' : ''})`)
+
+    if (this.flow !== active && this.statusValue.phase === 'idle') {
+      return { ok: false, ...this.statusValue }
+    }
     return { ok: true, ...this.statusValue, dir: active.dir }
   }
 
   async begin(alias?: string, proxyUrl?: string): Promise<PoolAuthStatus & { ok: boolean; dir?: string }> {
-    const staging = this.pool.createStagingSlot()
-    return this.startFlow({ stagingId: staging.id, dir: staging.dir, alias, proxyUrl })
+    return this.enqueueStart(() => {
+      const staging = this.pool.createStagingSlot()
+      return this.startFlow({ stagingId: staging.id, dir: staging.dir, alias, proxyUrl })
+    })
   }
 
   async beginPrimary(): Promise<PoolAuthStatus & { ok: boolean; dir?: string }> {
-    const { homedir } = await import('node:os')
-    return this.startFlow({ stagingId: 'acc_primary', dir: homedir(), primary: true })
+    return this.enqueueStart(async () => {
+      const { homedir } = await import('node:os')
+      return this.startFlow({ stagingId: 'acc_primary', dir: homedir(), primary: true })
+    })
   }
 
   async submitCode(input: string): Promise<PoolAuthStatus & { ok: boolean }> {

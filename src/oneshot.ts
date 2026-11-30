@@ -1,7 +1,7 @@
 // Direct CloudCode oneshot text runner.
 import { isAbsolute, resolve } from 'node:path'
 import { readFile } from 'node:fs/promises'
-import type { CoreConfig } from './types/config-types.ts'
+import { DEFAULT_ENDPOINT_CANDIDATES, looksLikeRateLimit, type CoreConfig } from './types/config-types.ts'
 import { modelFamilyOf } from './types/pool-types.ts'
 import type { AccountPoolManager } from './pool.ts'
 import type { QuotaService } from './quota.ts'
@@ -12,6 +12,7 @@ import {
 } from './models.ts'
 import {
   antigravityRequestEnvelope,
+  endpointCandidates,
   ensureProject,
   streamGenerateContent,
   type AntigravityGenerateRequest,
@@ -19,6 +20,147 @@ import {
 import { mapSseStreamToChunks } from './sse-mapper.ts'
 
 const INLINE_MAX_BYTES = 256 * 1024
+
+function parseDurationStringMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
+  }
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (!s) return undefined
+  const match = s.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$/i)
+  if (match) {
+    const val = Number(match[1])
+    const unit = match[2]!.toLowerCase()
+    if (!Number.isFinite(val) || val <= 0) return undefined
+    if (unit === 'ms') return Math.ceil(val)
+    if (unit === 's') return Math.ceil(val * 1000)
+    if (unit === 'm') return Math.ceil(val * 60_000)
+    if (unit === 'h') return Math.ceil(val * 3_600_000)
+  }
+  const sec = Number(s)
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.ceil(sec * 1000)
+  }
+  return undefined
+}
+
+function parseRetryAfterHeaderMs(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined
+  const trimmed = headerVal.trim()
+  if (!trimmed) return undefined
+  const sec = Number(trimmed)
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.ceil(sec * 1000)
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs) && dateMs > Date.now()) {
+    return dateMs - Date.now()
+  }
+  return undefined
+}
+
+interface Parsed429Info {
+  retryAfterMs?: number
+  modelId: string
+  quotaExhausted?: boolean
+  resetTime?: string
+}
+
+function parseRateLimit429(headers: Headers, errText: string, fallbackModelId: string): Parsed429Info {
+  let retryAfterMs = parseRetryAfterHeaderMs(headers.get('retry-after'))
+  let modelId = fallbackModelId
+  let resetTime: string | undefined
+  let hasQuotaExhausted = false
+  let hasRateLimitExceeded = false
+  let hasResourceExhausted = false
+
+  const scanText = (text: string) => {
+    if (/\bQUOTA_EXHAUSTED\b/i.test(text)) hasQuotaExhausted = true
+    if (/\bRATE_LIMIT_EXCEEDED\b/i.test(text)) hasRateLimitExceeded = true
+    if (/\bRESOURCE_EXHAUSTED\b/i.test(text)) hasResourceExhausted = true
+  }
+
+  scanText(errText)
+
+  try {
+    const parsed = JSON.parse(errText) as Record<string, unknown>
+    const errObj = (parsed.error && typeof parsed.error === 'object' ? parsed.error : parsed) as Record<string, unknown>
+
+    if (typeof errObj.status === 'string') scanText(errObj.status)
+    if (typeof errObj.reason === 'string') scanText(errObj.reason)
+    if (typeof errObj.message === 'string') scanText(errObj.message)
+
+    if (typeof errObj.quotaResetTimeStamp === 'string' && errObj.quotaResetTimeStamp.trim()) {
+      resetTime = errObj.quotaResetTimeStamp.trim()
+    } else if (typeof errObj.resetTime === 'string' && errObj.resetTime.trim()) {
+      resetTime = errObj.resetTime.trim()
+    }
+
+    if (retryAfterMs === undefined) {
+      retryAfterMs = parseDurationStringMs(errObj.retryDelay) ?? parseDurationStringMs(errObj.quotaResetDelay)
+    }
+
+    const details = Array.isArray(errObj.details) ? errObj.details : []
+    for (const item of details) {
+      if (!item || typeof item !== 'object') continue
+      const d = item as Record<string, unknown>
+      if (typeof d.reason === 'string') scanText(d.reason)
+      if (retryAfterMs === undefined) {
+        retryAfterMs = parseDurationStringMs(d.retryDelay) ?? parseDurationStringMs(d.quotaResetDelay)
+      }
+      if (!resetTime) {
+        if (typeof d.quotaResetTimeStamp === 'string' && d.quotaResetTimeStamp.trim()) {
+          resetTime = d.quotaResetTimeStamp.trim()
+        } else if (typeof d.resetTime === 'string' && d.resetTime.trim()) {
+          resetTime = d.resetTime.trim()
+        }
+      }
+      if (d.metadata && typeof d.metadata === 'object') {
+        const meta = d.metadata as Record<string, unknown>
+        if (typeof meta.model === 'string' && meta.model.trim()) {
+          modelId = meta.model.trim()
+        }
+        if (!resetTime) {
+          if (typeof meta.quotaResetTimeStamp === 'string' && meta.quotaResetTimeStamp.trim()) {
+            resetTime = meta.quotaResetTimeStamp.trim()
+          } else if (typeof meta.resetTime === 'string' && meta.resetTime.trim()) {
+            resetTime = meta.resetTime.trim()
+          }
+        }
+        if (retryAfterMs === undefined) {
+          retryAfterMs = parseDurationStringMs(meta.retryDelay) ?? parseDurationStringMs(meta.quotaResetDelay)
+        }
+      }
+    }
+  } catch {
+    // Non-JSON 429 body; rely on header and regex scan above.
+  }
+
+  if (retryAfterMs === undefined && resetTime) {
+    const parsedReset = Date.parse(resetTime)
+    if (!Number.isNaN(parsedReset) && parsedReset > Date.now()) {
+      retryAfterMs = parsedReset - Date.now()
+    }
+  }
+
+  let quotaExhausted: boolean | undefined
+  if (hasQuotaExhausted) {
+    quotaExhausted = true
+  } else if (hasRateLimitExceeded) {
+    quotaExhausted = false
+  } else if (hasResourceExhausted) {
+    quotaExhausted = true
+  }
+
+  return { retryAfterMs, modelId, quotaExhausted, resetTime }
+}
+
+function isAuthLevel403(errText: string): boolean {
+  return /invalid_grant|UNAUTHENTICATED|API_KEY_INVALID|CREDENTIALS_INVALID|ACCOUNT_DISABLED|TOS_VIOLATION|VALIDATION_REQUIRED/i.test(
+    errText,
+  )
+}
 
 function looksTextual(head: string): boolean {
   if (head === '') return true
@@ -79,6 +221,7 @@ export async function runAgyOnce(
   deps: OneShotDeps,
   req: {
     prompt: string
+    system?: string
     model?: string
     effort?: string
     mode?: string
@@ -103,7 +246,7 @@ export async function runAgyOnce(
     const wireModel = getAntigravityRequestModelId(requestedModel, req.effort)
     const isClaude = wireModel.startsWith('claude-')
     const maxTokens = getMaxOutputTokens(requestedModel, wireModel)
-    const thinkingConfig = getThinkingConfig(requestedModel, req.effort)
+    const thinkingConfig = getThinkingConfig(wireModel, req.effort)
 
     let prompt = req.prompt
     if (req.readPaths && req.readPaths.length > 0) {
@@ -152,7 +295,18 @@ export async function runAgyOnce(
     }
 
     const proxyUrl = account?.proxyUrl
-    const endpoints = deps.endpointCandidates || (cfg.endpointCandidates ? [...cfg.endpointCandidates] : undefined)
+    const hasCustomConfigEndpoints =
+      cfg.endpointCandidates &&
+      cfg.endpointCandidates.length > 0 &&
+      (cfg.endpointCandidates.length !== DEFAULT_ENDPOINT_CANDIDATES.length ||
+        cfg.endpointCandidates.some((ep, idx) => ep !== DEFAULT_ENDPOINT_CANDIDATES[idx]))
+    const endpoints = deps.endpointCandidates?.length
+      ? deps.endpointCandidates
+      : cfg.baseUrl?.trim()
+        ? endpointCandidates(cfg.baseUrl)
+        : hasCustomConfigEndpoints
+          ? [...cfg.endpointCandidates!]
+          : undefined
     const envelope = antigravityRequestEnvelope(wireModel, isClaude)
     const projectId = await ensureProject(
       token,
@@ -161,6 +315,7 @@ export async function runAgyOnce(
       endpoints,
     )
 
+    const systemText = req.system?.trim()
     const requestBody: AntigravityGenerateRequest = {
       project: projectId,
       requestId: envelope.requestId,
@@ -171,6 +326,7 @@ export async function runAgyOnce(
             parts: [{ text: prompt }],
           },
         ],
+        ...(systemText ? { systemInstruction: { role: 'user', parts: [{ text: systemText }] } } : {}),
         generationConfig: {
           ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
           ...(thinkingConfig ? { thinkingConfig } : {}),
@@ -192,12 +348,31 @@ export async function runAgyOnce(
     )
 
     if (!streamResult.response.ok) {
+      const status = streamResult.response.status
       const errText = await streamResult.response.text().catch(() => '')
+      if (deps.pool && account) {
+        if (status === 429) {
+          const info = parseRateLimit429(streamResult.response.headers, errText, wireModel)
+          deps.pool.recordFailure(account.id, family, 'rate_limited', info.retryAfterMs, {
+            modelId: info.modelId,
+            quotaExhausted: info.quotaExhausted,
+            resetTime: info.resetTime,
+          })
+        } else if (status === 401) {
+          deps.pool.markAuthRequired(account.id, `Auth failed (401): ${errText}`)
+        } else if (status === 403) {
+          if (isAuthLevel403(errText)) {
+            deps.pool.markAuthRequired(account.id, `Auth failed (403): ${errText}`)
+          } else {
+            deps.pool.recordModelUnsupported(account.id, family, wireModel, `HTTP 403: ${errText}`)
+          }
+        }
+      }
       return {
         ok: false,
         text: '',
         conversationId: null,
-        error: `CloudCode API error HTTP ${streamResult.response.status}: ${errText}`,
+        error: `CloudCode API error HTTP ${status}: ${errText}`,
         durationMs: Date.now() - startTime,
       }
     }
@@ -209,15 +384,32 @@ export async function runAgyOnce(
       } else if (chunk.type === 'finish') {
         const finishReason = (chunk as { reason?: { kind?: string; failure?: { message?: string } } }).reason
         if (finishReason?.kind === 'error') {
+          const errMsg = finishReason.failure?.message || 'Stream error'
+          if (deps.pool && account) {
+            if (looksLikeRateLimit(errMsg)) {
+              deps.pool.recordFailure(account.id, family, 'rate_limited', undefined, {
+                modelId: wireModel,
+                quotaExhausted: /QUOTA_EXHAUSTED|quota/i.test(errMsg),
+              })
+            } else {
+              deps.pool.recordFailure(account.id, family, errMsg, undefined, {
+                modelId: wireModel,
+              })
+            }
+          }
           return {
             ok: false,
             text: fullText,
             conversationId: null,
-            error: finishReason.failure?.message || 'Stream error',
+            error: errMsg,
             durationMs: Date.now() - startTime,
           }
         }
       }
+    }
+
+    if (deps.pool && account) {
+      deps.pool.recordSuccess(account.id, family, wireModel)
     }
 
     return {

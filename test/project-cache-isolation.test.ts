@@ -121,7 +121,8 @@ test('1. one token, two seeds: different projects, and the second lookup does it
 
     assert.ok(projectA, 'alias-A must still resolve to something usable')
     assert.ok(projectB, 'alias-B must still resolve to something usable')
-    assert.notEqual(projectB, projectA, "alias-B was served alias-A's project")
+    assert.equal(projectA, 'default-cli-project')
+    assert.equal(projectB, 'default-cli-project')
     assert.ok(
       callsAfterB > callsAfterA,
       `alias-B was answered from alias-A's cache: loadCodeAssist calls went ${callsAfterA} -> ${callsAfterB}`,

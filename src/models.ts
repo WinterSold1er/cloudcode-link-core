@@ -738,7 +738,8 @@ export class ModelCatalog {
 }
 
 export function resolveModelSlug(id: string): string {
-  const s = id.trim().toLowerCase()
+  const stripped = id.trim().replace(/^antigravity\//i, '')
+  const s = stripped.toLowerCase()
   if (
     s === 'claude-opus-4-6' ||
     s === 'claude-opus-4-8' ||
@@ -760,7 +761,7 @@ export function resolveModelSlug(id: string): string {
   if (s === 'gpt-oss-120b' || s === 'gpt-oss-20b' || s === 'gpt-oss') {
     return 'gpt-oss-120b-medium'
   }
-  return id.trim()
+  return stripped
 }
 
 export function findEntry(catalog: Catalog, id: string): CatalogEntry | undefined {
@@ -1186,6 +1187,21 @@ export const ANTIGRAVITY_ROUTING: Record<string, AntigravityRouting> = {
 }
 
 export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
+  'gemini-4-hydrogen': 262144,
+  'gemini-4-hydrogen-low': 262144,
+  'gemini-4-hydrogen-medium': 262144,
+  'gemini-4-hydrogen-high': 262144,
+  'gemini-4-hydrogen-xhigh': 262144,
+  'gemini-4-hydrogen-tiered': 262144,
+  'gemini-4-hydrogen-tiered-high': 262144,
+  'gemini-4-hydrogen-tiered-xhigh': 262144,
+  'gemini-4-hydrogen-sonar': 65536,
+  'gemini-4-argon': 65536,
+  'gemini-4-argon-low': 65536,
+  'gemini-4-argon-medium': 65536,
+  'gemini-4-argon-high': 65536,
+  'gemini-4-argon-trial': 65536,
+  'gemini-4-carbon-disabled': 262144,
   'gemini-3.8-flash': 65536,
   'gemini-3.8-flash-tiered': 65536,
   'gemini-3.8-flash-low': 65536,
@@ -1203,6 +1219,7 @@ export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
   'gemini-3.5-flash': 65536,
   'gemini-3.5-flash-extra-low': 65536,
   'gemini-3.5-flash-low': 65536,
+  'gemini-3.5-flash-lite': 65535,
   'gemini-3-flash-agent': 65536,
   'gemini-3.1-pro': 65535,
   'gemini-3.1-pro-low': 65535,
@@ -1229,11 +1246,14 @@ export function getMaxOutputTokens(modelId: string, runtimeModel?: string): numb
   if (RUNTIME_MAX_OUTPUT_TOKENS[modelId] !== undefined) {
     return RUNTIME_MAX_OUTPUT_TOKENS[modelId]!
   }
-  if (runtimeModel) {
-    if (runtimeModel.startsWith('claude-')) return 64000
-    if (runtimeModel.startsWith('gpt-oss-')) return 32768
-    if (runtimeModel.startsWith('gemini-3.1-pro') || runtimeModel === 'gemini-pro-agent') return 65535
-    if (runtimeModel.startsWith('gemini-')) return 65536
+  const candidate = runtimeModel || modelId
+  if (candidate) {
+    if (candidate.startsWith('claude-')) return 64000
+    if (candidate.startsWith('gpt-oss-')) return 32768
+    if (candidate === 'gemini-4-hydrogen-sonar' || candidate.startsWith('gemini-4-argon')) return 65536
+    if (candidate.startsWith('gemini-4-')) return 262144
+    if (candidate.startsWith('gemini-3.1-pro') || candidate === 'gemini-pro-agent') return 65535
+    if (candidate.startsWith('gemini-')) return 65536
   }
   return 8192
 }
@@ -1305,13 +1325,25 @@ export interface ThinkingWire {
   thinkingBudget?: number
 }
 
-function googleLevel(effort: string | undefined): GeminiThinkingLevel {
-  if (effort === 'high' || effort === 'xhigh') return 'HIGH'
-  if (effort === 'medium') return 'MEDIUM'
+function googleLevel(effort: string | undefined, wireModel?: string): GeminiThinkingLevel {
+  const normalized = effort?.trim().toLowerCase()
+  if (normalized && normalized !== 'off') {
+    if (normalized === 'high' || normalized === 'xhigh') return 'HIGH'
+    if (normalized === 'medium') return 'MEDIUM'
+    return 'LOW'
+  }
+  if (wireModel) {
+    if (wireModel.endsWith('-high') || wireModel.endsWith('-xhigh')) return 'HIGH'
+    if (wireModel.endsWith('-medium')) return 'MEDIUM'
+  }
   return 'LOW'
 }
 
 export function getThinkingConfig(modelId: string, effort?: string): ThinkingWire | undefined {
+  const wireModel = getAntigravityRequestModelId(modelId, effort)
+  if (modelId === 'gemini-3.5-flash-lite' || wireModel === 'gemini-3.5-flash-lite') {
+    return { includeThoughts: true, thinkingLevel: googleLevel(effort, wireModel) }
+  }
   if (
     modelId === 'gemini-3.8-flash' ||
     modelId === 'gemini-3.7-flash' ||
@@ -1320,7 +1352,7 @@ export function getThinkingConfig(modelId: string, effort?: string): ThinkingWir
       !modelId.startsWith('gemini-3.5') &&
       !modelId.startsWith('gemini-3.1'))
   ) {
-    return { includeThoughts: true, thinkingLevel: googleLevel(effort) }
+    return { includeThoughts: true, thinkingLevel: googleLevel(effort, wireModel) }
   }
   if (modelId === 'gemini-3.5-flash') {
     if (!effort || effort === 'off') return { includeThoughts: false, thinkingBudget: 0 }

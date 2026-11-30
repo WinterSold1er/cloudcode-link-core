@@ -4,7 +4,14 @@ import type {
   LlmResolvedModelInfo,
   StreamChunk,
 } from './types/protocol.ts'
-import { PROVIDER_ID, formatDuration, type CoreConfig } from './types/config-types.ts'
+import {
+  PROVIDER_ID,
+  formatDuration,
+  looksLikeAuthFailure,
+  looksLikeRateLimit,
+  parseResetDurationMs,
+  type CoreConfig,
+} from './types/config-types.ts'
 import { modelFamilyOf, type ManagedAccount, type ModelFamily } from './types/pool-types.ts'
 import type { AccountPoolManager } from './pool.ts'
 import type { QuotaService } from './quota.ts'
@@ -44,6 +51,155 @@ export interface AgyAdapterDeps {
   readImage?: ImageReader
   /** Custom endpoints override if configured. */
   endpointCandidates?: string[]
+}
+
+export interface Parsed429Info {
+  quotaExhausted: boolean
+  retryAfterMs?: number
+  resetTime?: string
+}
+
+function parseDurationStringMs(val: unknown): number | undefined {
+  if (typeof val !== 'string') return undefined
+  const trimmed = val.trim()
+  if (!trimmed) return undefined
+
+  const msMatch = trimmed.match(/^(\d+(?:\.\d+)?)ms$/i)
+  if (msMatch) {
+    const ms = Math.ceil(parseFloat(msMatch[1]!))
+    return ms > 0 ? ms : undefined
+  }
+
+  const hmsMatch = trimmed.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/i)
+  if (hmsMatch && (hmsMatch[1] || hmsMatch[2] || hmsMatch[3])) {
+    const h = parseInt(hmsMatch[1] || '0', 10)
+    const m = parseInt(hmsMatch[2] || '0', 10)
+    const s = parseFloat(hmsMatch[3] || '0')
+    const total = Math.ceil((h * 3600 + m * 60 + s) * 1000)
+    return total > 0 ? total : undefined
+  }
+
+  const numMatch = trimmed.match(/^\d+(?:\.\d+)?$/)
+  if (numMatch) {
+    const total = Math.ceil(parseFloat(trimmed) * 1000)
+    return total > 0 ? total : undefined
+  }
+
+  return undefined
+}
+
+export function parse429Body(errText: string, retryAfterHeader?: string): Parsed429Info {
+  let quotaExhausted = false
+  let sawRateLimitExceeded = false
+  let sawResourceExhausted = false
+  let retryAfterMs: number | undefined
+  let resetTime: string | undefined
+
+  if (errText) {
+    try {
+      const parsed = JSON.parse(errText) as Record<string, unknown>
+      const errObj = (parsed?.error && typeof parsed.error === 'object'
+        ? parsed.error
+        : parsed) as Record<string, unknown>
+
+      if (errObj.status === 'RESOURCE_EXHAUSTED') {
+        sawResourceExhausted = true
+      }
+      if (typeof errObj.resetTime === 'string' && errObj.resetTime.trim()) {
+        resetTime = errObj.resetTime.trim()
+      }
+      if (typeof errObj.quotaResetTimeStamp === 'string' && errObj.quotaResetTimeStamp.trim()) {
+        resetTime = errObj.quotaResetTimeStamp.trim()
+      }
+      if (errObj.retryDelay !== undefined) {
+        retryAfterMs = parseDurationStringMs(errObj.retryDelay) ?? retryAfterMs
+      }
+
+      const details = Array.isArray(errObj.details)
+        ? errObj.details
+        : Array.isArray(parsed?.details)
+          ? parsed.details
+          : []
+
+      for (const rawDetail of details) {
+        if (!rawDetail || typeof rawDetail !== 'object') continue
+        const detail = rawDetail as Record<string, unknown>
+        if (detail.reason === 'QUOTA_EXHAUSTED') quotaExhausted = true
+        if (detail.reason === 'RATE_LIMIT_EXCEEDED') sawRateLimitExceeded = true
+
+        if (detail.retryDelay !== undefined) {
+          retryAfterMs = parseDurationStringMs(detail.retryDelay) ?? retryAfterMs
+        }
+        if (typeof detail.quotaResetTimeStamp === 'string' && detail.quotaResetTimeStamp.trim()) {
+          resetTime = detail.quotaResetTimeStamp.trim()
+        }
+        if (typeof detail.resetTime === 'string' && detail.resetTime.trim()) {
+          resetTime = detail.resetTime.trim()
+        }
+
+        const meta = detail.metadata
+        if (meta && typeof meta === 'object') {
+          const m = meta as Record<string, unknown>
+          if (typeof m.quotaResetTimeStamp === 'string' && m.quotaResetTimeStamp.trim()) {
+            resetTime = m.quotaResetTimeStamp.trim()
+          }
+          if (typeof m.resetTime === 'string' && m.resetTime.trim()) {
+            resetTime = m.resetTime.trim()
+          }
+          if (m.quotaResetDelay !== undefined) {
+            retryAfterMs = parseDurationStringMs(m.quotaResetDelay) ?? retryAfterMs
+          }
+          if (m.retryDelay !== undefined) {
+            retryAfterMs = parseDurationStringMs(m.retryDelay) ?? retryAfterMs
+          }
+        }
+      }
+    } catch {
+      // Non-JSON error body; fall back to text heuristics below
+    }
+
+    if (!quotaExhausted && /\bQUOTA_EXHAUSTED\b/i.test(errText)) {
+      quotaExhausted = true
+    }
+    if (!sawRateLimitExceeded && /\bRATE_LIMIT_EXCEEDED\b/i.test(errText)) {
+      sawRateLimitExceeded = true
+    }
+    if (!sawResourceExhausted && /\bRESOURCE_EXHAUSTED\b/i.test(errText)) {
+      sawResourceExhausted = true
+    }
+    if (!quotaExhausted && !sawRateLimitExceeded && sawResourceExhausted) {
+      if (resetTime || /quota\s*(?:exhausted|exceeded|reached)/i.test(errText)) {
+        quotaExhausted = true
+      }
+    }
+  }
+
+  if (retryAfterMs === undefined && resetTime) {
+    const parsedTs = Date.parse(resetTime)
+    if (!Number.isNaN(parsedTs) && parsedTs > Date.now()) {
+      retryAfterMs = parsedTs - Date.now()
+    }
+  }
+
+  if (retryAfterMs === undefined && retryAfterHeader) {
+    const trimmed = retryAfterHeader.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const sec = parseInt(trimmed, 10)
+      if (sec > 0) retryAfterMs = sec * 1000
+    } else {
+      const parsedTs = Date.parse(trimmed)
+      if (!Number.isNaN(parsedTs) && parsedTs > Date.now()) {
+        retryAfterMs = parsedTs - Date.now()
+        if (!resetTime) resetTime = new Date(parsedTs).toISOString()
+      }
+    }
+  }
+
+  if (retryAfterMs === undefined && errText) {
+    retryAfterMs = parseResetDurationMs(errText)
+  }
+
+  return { quotaExhausted, retryAfterMs, resetTime }
 }
 
 export class AgyAdapter {
@@ -147,12 +303,11 @@ export class AgyAdapter {
     try {
       const wireModel = getAntigravityRequestModelId(options.model, options.reasoningEffort)
       const isClaude = wireModel.startsWith('claude-')
-      const isGptOss = wireModel.startsWith('gpt-oss-')
       const family = modelFamilyOf(wireModel)
       const maxTokens = options.maxTokens ?? getMaxOutputTokens(options.model, wireModel)
-      const thinkingConfig = getThinkingConfig(options.model, options.reasoningEffort)
+      const thinkingConfig = getThinkingConfig(wireModel, options.reasoningEffort)
 
-      const convertedTools = convertTools(options.tools, isClaude || isGptOss)
+      const convertedTools = convertTools(options.tools)
       // One projection per request: it carries the system instruction (DSH v4
       // delivers the loop's prompt as a system message) and every mapping loss.
       const projection = await convertRequest(options.messages, {
@@ -168,6 +323,7 @@ export class AgyAdapter {
       // Session management & session affinity (FR-01, FR-02)
       const rawSessionId = options.sessionId ? String(options.sessionId) : undefined
       let trajectoryId: string | undefined
+      let cascadeId: string | undefined
       let step: number | undefined
       let boundAccountId: string | undefined
 
@@ -175,6 +331,7 @@ export class AgyAdapter {
         const next = this.deps.sessionStore.nextStep(rawSessionId)
         step = next.step
         trajectoryId = next.trajectoryId
+        cascadeId = next.cascadeId
         boundAccountId = this.deps.sessionStore.getBoundAccount(rawSessionId)
       }
 
@@ -229,12 +386,16 @@ export class AgyAdapter {
             const resetMsg = status.resetInMs && status.resetInMs > 0
               ? ` Resets in ${formatDuration(status.resetInMs)}.`
               : ''
+            const suppressedMsg =
+              status.reason === 'rate_limited'
+                ? `Antigravity rate limited for model family '${family}'.${resetMsg}`
+                : `Antigravity quota exhausted for model family '${family}'.${resetMsg}`
             yield {
               type: 'finish',
               reason: {
                 kind: 'error',
                 failure: {
-                  message: `Antigravity quota exhausted for model family '${family}'.${resetMsg}`,
+                  message: suppressedMsg,
                   code: 'RATE_LIMIT',
                 },
               },
@@ -300,6 +461,7 @@ export class AgyAdapter {
           const envelope = antigravityRequestEnvelope(wireModel, isClaude, {
             sessionId: rawSessionId,
             trajectoryId,
+            cascadeId,
             step,
           })
           const projectId = await ensureProject(
@@ -323,7 +485,6 @@ export class AgyAdapter {
                 ...(thinkingConfig ? { thinkingConfig } : {}),
               },
               ...(convertedTools ? { tools: convertedTools } : {}),
-              ...(convertedTools ? { toolConfig: { functionCallingConfig: { mode: 'AUTO' } } } : {}),
               sessionId: envelope.sessionId,
               labels: envelope.labels,
             },
@@ -366,8 +527,22 @@ export class AgyAdapter {
             const errText = await res.text().catch(() => '')
             if (res.status === 429) {
               const resetHeader = res.headers.get('retry-after') || undefined
+              const { quotaExhausted, retryAfterMs, resetTime } = parse429Body(errText, resetHeader)
               if (this.deps.pool && account) {
-                this.deps.pool.recordFailure(account.id, family, errText || 'Rate limit 429', resetHeader)
+                const pool = this.deps.pool as AccountPoolManager & {
+                  recordFailure(
+                    id: string,
+                    family: ModelFamily,
+                    reason: string,
+                    retryAfterMs?: number | string,
+                    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+                  ): void
+                }
+                pool.recordFailure(account.id, family, 'rate_limited', retryAfterMs, {
+                  modelId: wireModel,
+                  quotaExhausted,
+                  resetTime,
+                })
               }
               if (!hasEmitted && attempt < maxAttempts) {
                 this.deps.log?.(`Rate limited (429) on ${accountId}, switching accounts...`)
@@ -397,14 +572,18 @@ export class AgyAdapter {
 
           // 7. Consume SSE chunks
           let runOk = true
+          let streamFailure: { message?: string; code?: string } | undefined
           for await (const chunk of mapSseStreamToChunks(res, options.signal, () => {
             hasEmitted = true
           })) {
             yield chunk
             if (chunk.type === 'finish') {
-              const finishReason = (chunk as { reason?: { kind?: string } }).reason
+              const finishReason = (
+                chunk as { reason?: { kind?: string; failure?: { message?: string; code?: string } } }
+              ).reason
               if (finishReason?.kind === 'error') {
                 runOk = false
+                streamFailure = finishReason.failure
               }
             }
           }
@@ -420,6 +599,33 @@ export class AgyAdapter {
               model: wireModel,
             })
           } else {
+            if (this.deps.pool && account) {
+              const errMsg = streamFailure?.message || ''
+              const errCode = streamFailure?.code || ''
+              if (looksLikeAuthFailure(errMsg) || errCode === 'AUTH_REQUIRED' || errCode === 'AUTH') {
+                this.deps.pool.markAuthRequired(account.id, errMsg || 'Auth failed in SSE stream')
+              } else if (
+                looksLikeRateLimit(errMsg) ||
+                errCode === 'RATE_LIMIT' ||
+                errCode === 'QUOTA_EXHAUSTED'
+              ) {
+                const { quotaExhausted, retryAfterMs, resetTime } = parse429Body(errMsg)
+                const pool = this.deps.pool as AccountPoolManager & {
+                  recordFailure(
+                    id: string,
+                    family: ModelFamily,
+                    reason: string,
+                    retryAfterMs?: number | string,
+                    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+                  ): void
+                }
+                pool.recordFailure(account.id, family, 'rate_limited', retryAfterMs, {
+                  modelId: wireModel,
+                  quotaExhausted,
+                  resetTime,
+                })
+              }
+            }
             this.deps.onRun?.({
               ok: false,
               code: 'STREAM_ERROR',

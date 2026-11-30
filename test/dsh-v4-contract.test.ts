@@ -170,6 +170,7 @@ describe('DSH v4 contract: role coverage', () => {
     ])
 
     assert.deepEqual(projection.systemInstruction, {
+      role: 'user',
       parts: [{ text: 'You are an AI agent powered by DeepSeek Harness.' }],
     })
     assert.deepEqual(projection.contents, [{ role: 'user', parts: [{ text: 'hi' }] }])
@@ -186,6 +187,7 @@ describe('DSH v4 contract: role coverage', () => {
     )
 
     assert.deepEqual(projection.systemInstruction, {
+      role: 'user',
       parts: [{ text: 'ONE-SHOT' }, { text: 'SYS-1' }, { text: 'DEV-1' }],
     })
   })
@@ -196,7 +198,7 @@ describe('DSH v4 contract: role coverage', () => {
       { role: 'user', content: [text('hi')] },
     ])
 
-    assert.deepEqual(projection.systemInstruction, { parts: [{ text: 'DEV' }] })
+    assert.deepEqual(projection.systemInstruction, { role: 'user', parts: [{ text: 'DEV' }] })
     assert.ok(
       projection.warnings.some((w) => w.includes('tool-addition')),
       `expected a tool-addition warning, got ${JSON.stringify(projection.warnings)}`,

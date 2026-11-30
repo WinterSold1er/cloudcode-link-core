@@ -584,3 +584,78 @@ test('getFamilyStatus accurately reports health, suppression and reset countdown
   assert.ok(typeof rateLimitStatus.resetInMs === 'number' && rateLimitStatus.resetInMs > 0)
 })
 
+test('recordFailure with modelId records model-level cooldown and quota without blocking the whole family', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pool-model-fail-'))
+  const pool = new AccountPoolManager(dir)
+  const acc1 = pool.getAccounts()[0]!
+  const acc2 = pool.createAccountSlot('Account 2')
+
+  const resetTime = new Date(Date.now() + 60_000).toISOString()
+  pool.recordFailure(acc1.id, 'google', 'rate_limited', 30_000, {
+    modelId: 'gemini-2.5-pro',
+    quotaExhausted: true,
+    resetTime,
+  })
+
+  const updated1 = pool.getAccount(acc1.id)!
+  assert.equal(updated1.cooldowns.google, undefined, 'family-wide cooldown must not be set for model-specific failure')
+  assert.ok(updated1.modelCooldowns?.['gemini-2.5-pro'], 'modelCooldowns entry must be created')
+  assert.equal(updated1.modelCooldowns!['gemini-2.5-pro']!.reason, 'rate_limited')
+  assert.equal(updated1.modelCooldowns!['gemini-2.5-pro']!.consecutiveFailures, 1)
+  assert.ok(updated1.modelCooldowns!['gemini-2.5-pro']!.cooldownUntil > Date.now() + 20_000)
+
+  assert.ok(updated1.modelQuotas?.['gemini-2.5-pro'], 'modelQuotas entry must be created when quotaExhausted is true')
+  assert.equal(updated1.modelQuotas!['gemini-2.5-pro']!.remainingFraction, 0)
+  assert.equal(updated1.modelQuotas!['gemini-2.5-pro']!.resetTime, resetTime)
+  assert.equal(typeof updated1.modelQuotas!['gemini-2.5-pro']!.updatedAt, 'number')
+
+  // isAccountHealthy respects model-level cooldown/exhaustion while keeping other models healthy
+  assert.equal(pool.isAccountHealthy(updated1, 'google', 'gemini-2.5-pro'), false)
+  assert.equal(pool.isAccountHealthy(updated1, 'google', 'gemini-2.5-flash'), true)
+  assert.equal(pool.isAccountHealthy(updated1, 'google'), true)
+
+  // selectAccount fails over to acc2 for gemini-2.5-pro, while acc1 remains selectable for gemini-2.5-flash
+  assert.equal(pool.selectAccount('google', 'gemini-2.5-pro')?.id, acc2.id)
+  assert.ok(pool.selectAccount('google', 'gemini-2.5-flash') !== null)
+
+  // Exhaust acc2 for gemini-2.5-pro as well -> getFamilyStatus reports rate_limited with resetInMs
+  pool.recordFailure(acc2.id, 'google', 'rate_limited', 45_000, {
+    modelId: 'gemini-2.5-pro',
+  })
+  assert.equal(pool.selectAccount('google', 'gemini-2.5-pro'), null)
+  const modelStatus = pool.getFamilyStatus('google', 'gemini-2.5-pro')
+  assert.equal(modelStatus.hasAccount, true)
+  assert.equal(modelStatus.suppressed, true)
+  assert.equal(modelStatus.reason, 'rate_limited')
+  assert.ok(typeof modelStatus.resetInMs === 'number' && modelStatus.resetInMs > 0)
+
+  // Other model in the same family is still not suppressed
+  const otherModelStatus = pool.getFamilyStatus('google', 'gemini-2.5-flash')
+  assert.equal(otherModelStatus.suppressed, false)
+
+  // recordSuccess with wireModel clears modelCooldowns[modelId]
+  pool.recordSuccess(acc2.id, 'google', 'gemini-2.5-pro')
+  assert.equal(pool.getAccount(acc2.id)!.modelCooldowns?.['gemini-2.5-pro'], undefined)
+  assert.equal(pool.isAccountHealthy(pool.getAccount(acc2.id)!, 'google', 'gemini-2.5-pro'), true)
+})
+
+test('recordFailure with quotaExhausted and no modelId updates family quota', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pool-family-exhaust-'))
+  const pool = new AccountPoolManager(dir)
+  const acc = pool.createAccountSlot('Account 1')
+
+  const resetTime = new Date(Date.now() + 120_000).toISOString()
+  pool.recordFailure(acc.id, 'anthropic', 'rate_limited', undefined, {
+    quotaExhausted: true,
+    resetTime,
+  })
+
+  const updated = pool.getAccount(acc.id)!
+  assert.ok(updated.cooldowns.anthropic)
+  assert.equal(updated.quotas.anthropic?.remainingFraction, 0)
+  assert.equal(updated.quotas.anthropic?.resetTime, resetTime)
+  assert.equal(typeof updated.quotas.anthropic?.updatedAt, 'number')
+  assert.equal(pool.isAccountHealthy(updated, 'anthropic'), false)
+})
+
+

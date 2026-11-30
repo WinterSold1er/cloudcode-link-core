@@ -655,5 +655,32 @@ test('getFallbackRuntimeModel supports Gemini 3.8 failover to 3.7', () => {
   assert.equal(getFallbackRuntimeModel('gemini-3.8-flash-tiered'), 'gemini-3.7-flash-low')
 })
 
+test('resolveModelSlug strips antigravity/ prefix case-insensitively', () => {
+  assert.equal(resolveModelSlug('antigravity/gemini-4-hydrogen-sonar'), 'gemini-4-hydrogen-sonar')
+  assert.equal(resolveModelSlug('antigravity/gemini-4-hydrogen'), 'gemini-4-hydrogen')
+  assert.equal(resolveModelSlug('Antigravity/gemini-4-hydrogen-sonar'), 'gemini-4-hydrogen-sonar')
+  assert.equal(resolveModelSlug('ANTIGRAVITY/gemini-4-hydrogen-sonar'), 'gemini-4-hydrogen-sonar')
+})
+
+test('getAntigravityRequestModelId handles antigravity/ prefix for gemini-4-hydrogen models', () => {
+  assert.equal(
+    getAntigravityRequestModelId('antigravity/gemini-4-hydrogen-sonar'),
+    'gemini-4-hydrogen-sonar',
+  )
+  assert.equal(
+    getAntigravityRequestModelId('antigravity/gemini-4-hydrogen'),
+    'gemini-4-hydrogen-medium',
+  )
+  assert.equal(
+    getAntigravityRequestModelId('Antigravity/gemini-4-hydrogen-sonar'),
+    'gemini-4-hydrogen-sonar',
+  )
+  assert.equal(
+    getAntigravityRequestModelId('ANTIGRAVITY/gemini-4-hydrogen-sonar'),
+    'gemini-4-hydrogen-sonar',
+  )
+})
+
+
 
 

@@ -20,7 +20,7 @@ import {
   encodeGrpcFrame,
   decodeGrpcFrames,
 } from './proto.ts'
-import { parseRobinGrpcFramesToChunks } from './stream-mapper.ts'
+import { parseRobinGrpcFramesToChunks, mapRobinResponsesToChunks } from './stream-mapper.ts'
 import { resolveGeminiAppToken, formatGeminiAppAuthGuidance } from './auth.ts'
 import type { GeminiAppPoolManager } from './pool.ts'
 
@@ -239,6 +239,7 @@ export class GeminiAppClient {
     grpcPayload: Uint8Array,
     signal?: AbortSignal,
     onFirstEmit?: () => void,
+    onFullText?: (fullText: string) => void,
   ): AsyncGenerator<StreamChunk, void, unknown> {
     const headers: Record<string, string> = {
       'content-type': 'application/grpc',
@@ -267,7 +268,32 @@ export class GeminiAppClient {
       return
     }
 
-    yield* parseRobinGrpcFramesToChunks(transportResult.frames, signal, onFirstEmit)
+    if (!onFullText) {
+      yield* parseRobinGrpcFramesToChunks(transportResult.frames, signal, onFirstEmit)
+      return
+    }
+
+    const reportFullText = onFullText
+    async function* decodeFrames(): AsyncGenerator<ProcessQueryResponse, void, unknown> {
+      for await (const frame of transportResult.frames) {
+        if (signal?.aborted) return
+        let decoded: ProcessQueryResponse
+        try {
+          decoded = decodeProcessQueryResponse(frame)
+        } catch (err) {
+          throw new Error(
+            `Failed to decode Gemini App Protobuf frame: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+        const fullText = decoded.chatHistoryOutput?.fullText
+        if (fullText) {
+          reportFullText(fullText)
+        }
+        yield decoded
+      }
+    }
+
+    yield* mapRobinResponsesToChunks(decodeFrames(), signal, onFirstEmit)
   }
 
   /**
@@ -277,6 +303,7 @@ export class GeminiAppClient {
     request: ProcessQueryRequest,
     signal?: AbortSignal,
     onFirstEmit?: () => void,
+    onFullText?: (fullText: string) => void,
   ): AsyncGenerator<StreamChunk, void, unknown> {
     const endpoint = this.config.endpoint || ROBIN_DEFAULT_ENDPOINT
     const grpcPayload = this.buildGrpcPayload(request)
@@ -320,6 +347,7 @@ export class GeminiAppClient {
             grpcPayload,
             signal,
             onFirstEmit,
+            onFullText,
           )) {
             if (chunk.type === 'content-block-start' || chunk.type === 'content-block-delta') {
               hasEmittedContent = true
@@ -418,7 +446,7 @@ export class GeminiAppClient {
       return
     }
 
-    yield* this.executeWithToken(token, endpoint, grpcPayload, signal, onFirstEmit)
+    yield* this.executeWithToken(token, endpoint, grpcPayload, signal, onFirstEmit, onFullText)
   }
 
   /**
@@ -429,9 +457,17 @@ export class GeminiAppClient {
     signal?: AbortSignal,
   ): Promise<{ text: string; response: ProcessQueryResponse }> {
     let accumulatedText = ''
+    let latestFullText: string | null = null
     let lastError: Error | null = null
 
-    for await (const chunk of this.streamProcessQuery(request, signal)) {
+    for await (const chunk of this.streamProcessQuery(
+      request,
+      signal,
+      undefined,
+      (fullText) => {
+        latestFullText = fullText
+      },
+    )) {
       if (chunk.type === 'text-delta') {
         accumulatedText += chunk.text
       } else if (chunk.type === 'finish') {
@@ -449,11 +485,13 @@ export class GeminiAppClient {
       throw lastError
     }
 
+    const finalText = latestFullText ?? accumulatedText
+
     return {
-      text: accumulatedText,
+      text: finalText,
       response: {
         chatHistoryOutput: {
-          fullText: accumulatedText,
+          fullText: finalText,
           deltaText: '',
         },
       },

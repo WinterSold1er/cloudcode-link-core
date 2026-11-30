@@ -314,7 +314,8 @@ test('6. with no project named by the backend, no query RPC is sent and the resu
     )
 
     // The id the previous fallback put on the wire must now be absent from every socket write.
-    const invented = defaultProjectId('seed-alpha')
+    const invented = stableProjectId('seed-alpha')
+    const cliDefault = defaultProjectId('seed-alpha')
     assert.match(
       invented,
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
@@ -323,6 +324,7 @@ test('6. with no project named by the backend, no query RPC is sent and the resu
     for (const entry of dead.requests) {
       assert.ok(!entry.body.includes('"project"'), `${entry.path} must not carry a project field when none was resolved`)
       assert.ok(!entry.body.includes(invented), `${entry.path} must not carry the derived id ${invented}`)
+      assert.ok(!entry.body.includes(cliDefault), `${entry.path} must not carry the fallback id ${cliDefault}`)
     }
   } finally {
     await dead.close()

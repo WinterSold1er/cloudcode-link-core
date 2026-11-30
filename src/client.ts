@@ -215,6 +215,7 @@ export interface GeminiGenerationConfig {
 export interface GeminiRequestBody {
   contents: GeminiContent[]
   systemInstruction?: {
+    role?: string
     parts: GeminiTextPart[]
   }
   generationConfig?: GeminiGenerationConfig
@@ -306,6 +307,8 @@ export function antigravityHeaders(token: string): Record<string, string> {
   }
 }
 
+export const DEFAULT_CLI_PROJECT_ID = 'default-cli-project'
+
 export function stableProjectId(seed: string): string {
   const bytes = createHash('sha1').update(`antigravity:${seed}`).digest().subarray(0, 16)
   bytes[6] = (bytes[6]! & 0x0f) | 0x50
@@ -314,8 +317,8 @@ export function stableProjectId(seed: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-export function defaultProjectId(seed = 'antigravity-default'): string {
-  return process.env.ANTIGRAVITY_PROJECT_ID?.trim() || stableProjectId(seed)
+export function defaultProjectId(_seed = DEFAULT_PROJECT_SEED): string {
+  return process.env.ANTIGRAVITY_PROJECT_ID?.trim() || DEFAULT_CLI_PROJECT_ID
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1048,10 +1051,9 @@ function isNonGeminiWireModel(wireModelId: string): boolean {
  *   labels     cascade_id, root_cascade_id, trajectory_id, request_id (`<trajectory_id>-<n>`),
  *              last_step_index, model_enum, used_claude, used_claude_conservative,
  *              used_non_gemini_model
- * `step` stays the 1-based step number this client has always used for `last_step_index`; agy
- * writes the 0-based index there while its requestId carries the 1-based count, so the two
- * segments differ by one in the capture. Offsetting ours would silently break every existing
- * caller and test that reads last_step_index, so the label keeps its 1-based meaning.
+ * `cascade_id` is generated independently from `trajectory_id`, and `last_step_index` /
+ * `labels.request_id` carry the 0-based index (`Math.max(0, step - 1)`) while `requestId` carries
+ * the 1-based `step`, matching agy 1.3.5 wire captures.
  */
 export function antigravityRequestEnvelope(
   wireModelId: string,
@@ -1066,8 +1068,14 @@ export function antigravityRequestEnvelope(
 } {
   const trajectoryId = options?.trajectoryId ?? randomUUID()
   const step = options?.step ?? 1
+  const stepIndex = Math.max(0, step - 1)
   const requestType = options?.requestType ?? AGY_REQUEST_TYPE.agent
-  const cascadeId = options?.cascadeId?.trim() || trajectoryId
+  let cascadeId = options?.cascadeId?.trim() || ''
+  if (!cascadeId || cascadeId === trajectoryId) {
+    do {
+      cascadeId = randomUUID()
+    } while (cascadeId === trajectoryId)
+  }
   const rootCascadeId = options?.rootCascadeId?.trim() || cascadeId
   const wireSessionId = options?.sessionId ? fnv1a64Signed(options.sessionId) : fnv1a64Signed(trajectoryId)
   const epochMs = (options?.now ?? Date.now)()
@@ -1080,8 +1088,8 @@ export function antigravityRequestEnvelope(
     cascade_id: cascadeId,
     root_cascade_id: rootCascadeId,
     trajectory_id: trajectoryId,
-    request_id: `${trajectoryId}-${step}`,
-    last_step_index: String(step),
+    request_id: `${trajectoryId}-${stepIndex}`,
+    last_step_index: String(stepIndex),
     used_claude: isClaude ? 'true' : 'false',
     used_claude_conservative: usedClaudeConservative ? 'true' : 'false',
     used_non_gemini_model: isNonGeminiWireModel(wireModelId) ? 'true' : 'false',
@@ -1102,14 +1110,11 @@ export async function streamGenerateContent(
   customEndpoints?: string[],
 ): Promise<{ response: Response; endpoint: string }> {
   const endpoints = customEndpoints && customEndpoints.length ? customEndpoints : getEndpointCandidatesForModel(request.model)
-  const isClaude = request.model.startsWith('claude-')
-  const headers: Record<string, string> = {
-    ...antigravityHeaders(token),
-    ...(isClaude ? { 'anthropic-beta': 'interleaved-thinking-2025-05-14' } : {}),
-  }
+  const headers = antigravityHeaders(token)
   const body = JSON.stringify(request)
 
-  let lastResponse: Response | undefined
+  let lastResult: { response: Response; endpoint: string } | undefined
+  let rateLimitResult: { response: Response; endpoint: string } | undefined
   let lastError: Error | undefined
 
   for (const endpoint of endpoints) {
@@ -1127,9 +1132,12 @@ export async function streamGenerateContent(
         return { response: res, endpoint }
       }
 
-      lastResponse = res
-      if (res.status === 401 || res.status === 403 || res.status === 400 || res.status === 429) {
-        return { response: res, endpoint }
+      lastResult = { response: res, endpoint }
+      if (res.status === 401 || res.status === 403 || res.status === 400) {
+        return lastResult
+      }
+      if (res.status === 429 && !rateLimitResult) {
+        rateLimitResult = lastResult
       }
     } catch (err) {
       lastError = err as Error
@@ -1137,8 +1145,11 @@ export async function streamGenerateContent(
     }
   }
 
-  if (lastResponse) {
-    return { response: lastResponse, endpoint: endpoints[0] || DEFAULT_ENDPOINT }
+  if (rateLimitResult) {
+    return rateLimitResult
+  }
+  if (lastResult) {
+    return lastResult
   }
   throw lastError || new Error('All Google CloudCode endpoints failed to connect')
 }

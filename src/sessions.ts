@@ -11,12 +11,22 @@ export interface SessionBinding {
   model?: string
   /** Deterministic FNV-1a 64-bit signed wire session ID */
   wireSessionId?: string
+  /** Stable UUID for this session's cascade, independent from trajectoryId */
+  cascadeId?: string
   /** Stable UUID for this session, constant across turns within the session */
   trajectoryId?: string
   /** Monotonically increasing step counter (1, 2, 3...) */
   lastStepIndex?: number
   /** Account ID bound for session affinity */
   accountId?: string
+}
+
+function createDistinctUuid(other?: string): string {
+  let id = randomUUID()
+  while (id === other) {
+    id = randomUUID()
+  }
+  return id
 }
 
 /**
@@ -100,7 +110,11 @@ export class SessionStore {
         modified = true
       }
       if (!existing.trajectoryId) {
-        existing.trajectoryId = randomUUID()
+        existing.trajectoryId = createDistinctUuid(existing.cascadeId)
+        modified = true
+      }
+      if (!existing.cascadeId || existing.cascadeId === existing.trajectoryId) {
+        existing.cascadeId = createDistinctUuid(existing.trajectoryId)
         modified = true
       }
       if (existing.lastStepIndex === undefined) {
@@ -118,9 +132,12 @@ export class SessionStore {
       return existing
     }
 
+    const trajectoryId = randomUUID()
+    const cascadeId = createDistinctUuid(trajectoryId)
     const created: SessionBinding = {
       wireSessionId: fnv1a64Signed(sessionId),
-      trajectoryId: randomUUID(),
+      cascadeId,
+      trajectoryId,
       lastStepIndex: 0,
       accountId: preferredAccountId,
       updatedAt: Date.now(),
@@ -132,10 +149,18 @@ export class SessionStore {
 
   /**
    * Monotonically advances step counter (1, 2, 3...) for the given session.
-   * Returns the updated step, stable trajectoryId, and deterministic wireSessionId.
+   * Returns the updated step, stable cascadeId & trajectoryId, and deterministic wireSessionId.
    */
-  nextStep(sessionId: string): { step: number; trajectoryId: string; wireSessionId: string } {
+  nextStep(sessionId: string): {
+    step: number
+    trajectoryId: string
+    cascadeId: string
+    wireSessionId: string
+  } {
     const session = this.getOrCreate(sessionId)
+    if (!session.cascadeId || session.cascadeId === session.trajectoryId) {
+      session.cascadeId = createDistinctUuid(session.trajectoryId)
+    }
     const nextStep = (session.lastStepIndex ?? 0) + 1
     session.lastStepIndex = nextStep
     session.updatedAt = Date.now()
@@ -143,6 +168,7 @@ export class SessionStore {
     return {
       step: nextStep,
       trajectoryId: session.trajectoryId!,
+      cascadeId: session.cascadeId!,
       wireSessionId: session.wireSessionId!,
     }
   }

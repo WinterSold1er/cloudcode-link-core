@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import {
   AccountPoolManager,
   hasModelCapability,
+  hasNativeModelEntitlement,
   modelEntitlementOf,
   type CapableAccountResult,
 } from '../src/pool.ts'
@@ -94,7 +95,7 @@ test('1. hasModelCapability correctly inspects account models for G4 capability 
   }
 })
 
-test('2. findCapableAccount dynamically locates privileged account without hardcoding', () => {
+test('2. the pool selects the entitled account dynamically; the lending helper is gone', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-lending-test-'))
   try {
     // Generate unpredictable dynamic account IDs
@@ -126,26 +127,45 @@ test('2. findCapableAccount dynamically locates privileged account without hardc
 
     const pool = new AccountPoolManager(dir)
 
-    // Dynamically find account capable of serving gemini-4-hydrogen-high
-    const capable = pool.findCapableAccount('google', 'gemini-4-hydrogen-high')
-    assert.ok(capable, 'Expected a capable account to be found dynamically')
-    assert.equal(capable.id, dynamicPrivId, 'Must dynamically find the privileged account id, not a hardcoded value')
-    assert.equal(capable.email, 'privileged@example.com')
+    // The donor-lookup helper of the lending design is removed: nothing in the pool may go looking
+    // for another account's credentials.
+    assert.equal(
+      typeof (pool as unknown as Record<string, unknown>).findCapableAccount,
+      'undefined',
+      'findCapableAccount must no longer exist on the pool',
+    )
 
-    // Boundary: When the privileged account is put into cooldown (e.g. 429 quota exhausted), no capable account remains
+    // Dynamically resolve the account that serves gemini-4-hydrogen-high: it is the entitled one.
+    const selected = pool.selectAccount('google', 'gemini-4-hydrogen-high')
+    assert.ok(selected, 'Expected a capable account to be selected dynamically')
+    assert.equal(selected.id, dynamicPrivId, 'Must dynamically select the entitled account id, not a hardcoded value')
+    assert.equal(selected.email, 'privileged@example.com')
+
+    const resolved = pool.getCapableAccount('gemini-4-hydrogen-high', dynamicRegId1)
+    assert.ok(resolved)
+    assert.equal('borrowedFrom' in resolved, false, 'No second account may appear in a resolution')
+    assert.equal(resolved.account.id, dynamicPrivId, 'The entitled account serves it itself')
+    assert.equal(resolved.modelToUse, 'gemini-4-hydrogen-high')
+    assert.equal(resolved.isFallback, false)
+
+    // Boundary: When the entitled account is put into cooldown (e.g. 429 quota exhausted), no
+    // account may be pressed into service for that model.
     pool.recordFailure(dynamicPrivId, 'google', 'Rate limit exceeded 429')
-    const capableAfterCooldown = pool.findCapableAccount('google', 'gemini-4-hydrogen-high')
-    assert.equal(capableAfterCooldown, null, 'Must return null when the only capable account is cooling down')
+    assert.equal(
+      pool.selectAccount('google', 'gemini-4-hydrogen-high'),
+      null,
+      'Must return null when the only capable account is cooling down',
+    )
 
-    // Boundary: Unknown model returns null when no account supports it
-    const capableUnknown = pool.findCapableAccount('google', 'non-existent-g4-ultra-model-disabled')
-    assert.equal(capableUnknown, null)
+    // Boundary: An unservable model is denied for every account (the unknown-family rule never
+    // revives a `-disabled` id), so nothing is selected.
+    assert.equal(pool.selectAccount('google', 'non-existent-g4-ultra-model-disabled'), null)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('3. findCapableAccount prioritizes accounts with higher remaining quota fraction', () => {
+test('3. selection prefers the account with a real quota advantage', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-lending-test-'))
   try {
     const privLowQuotaId = `priv_low_${Date.now()}`
@@ -174,15 +194,54 @@ test('3. findCapableAccount prioritizes accounts with higher remaining quota fra
     writeFileSync(join(dir, 'pool.json'), JSON.stringify(poolData, null, 2))
 
     const pool = new AccountPoolManager(dir)
-    const capable = pool.findCapableAccount('google', 'gemini-4-hydrogen-high')
-    assert.ok(capable)
-    assert.equal(capable.id, privHighQuotaId, 'Should pick the account with higher remaining quota fraction')
+    const picked = pool.selectAccount('google', 'gemini-4-hydrogen-high')
+    assert.ok(picked)
+    assert.equal(picked.id, privHighQuotaId, 'Should pick the account with higher remaining quota fraction')
+    assert.equal('borrowedFrom' in picked, false, 'A selected account never carries a donor')
+
+    // Boundary: a 5-point spread is noise, so fairness (least recently used, pool order) decides and
+    // the richer account is NOT jumped over.
+    const nearTieDir = mkdtempSync(join(tmpdir(), 'agy-lending-near-tie-'))
+    try {
+      writeFileSync(
+        join(nearTieDir, 'pool.json'),
+        JSON.stringify(
+          {
+            version: 1,
+            mode: 'round-robin',
+            defaultCooldownMs: 900000,
+            maxCooldownMs: 3600000,
+            accounts: [
+              createTestAccount(
+                'priv_first',
+                'priv_first@example.com',
+                [{ modelId: 'gemini-4-hydrogen-high' }],
+                { remainingFraction: 0.5 },
+              ),
+              createTestAccount(
+                'priv_richer',
+                'priv_richer@example.com',
+                [{ modelId: 'gemini-4-hydrogen-high' }],
+                { remainingFraction: 0.55 },
+              ),
+            ],
+          },
+          null,
+          2,
+        ),
+      )
+      const tiePool = new AccountPoolManager(nearTieDir)
+      const tiePick = tiePool.selectAccount('google', 'gemini-4-hydrogen-high')
+      assert.equal(tiePick?.id, 'priv_first', 'A small quota spread must not override selection fairness')
+    } finally {
+      rmSync(nearTieDir, { recursive: true, force: true })
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('4. getCapableAccount executes native direct, capability lending, universal model, and graceful fallback', () => {
+test('4. getCapableAccount resolves native direct, the entitled account, universal models, and graceful fallback without ever borrowing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-lending-test-'))
   try {
     const privId = `priv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
@@ -211,24 +270,28 @@ test('4. getCapableAccount executes native direct, capability lending, universal
     const resNative: CapableAccountResult | null = pool.getCapableAccount('gemini-4-hydrogen-high', privId)
     assert.ok(resNative, 'Expected valid CapableAccountResult for native account')
     assert.equal(resNative.account.id, privId)
-    assert.equal(resNative.borrowedFrom, undefined, 'Native direct must have borrowedFrom: undefined')
+    assert.equal('borrowedFrom' in resNative, false, 'A resolution must never carry a second account')
     assert.equal(resNative.modelToUse, 'gemini-4-hydrogen-high')
     assert.equal(resNative.isFallback, false)
 
-    // Scenario 2 (Capability Lending): Specified preferredAccountId is regular account requesting gemini-4-hydrogen-high
-    const resLended: CapableAccountResult | null = pool.getCapableAccount('gemini-4-hydrogen-high', regId)
-    assert.ok(resLended, 'Expected valid CapableAccountResult with capability lending')
-    assert.equal(resLended.account.id, regId, 'Keeps original regular account identity for session affinity')
-    assert.ok(resLended.borrowedFrom, 'Must have borrowedFrom account')
-    assert.equal(resLended.borrowedFrom?.id, privId, 'Must borrow from the privileged account')
-    assert.equal(resLended.modelToUse, 'gemini-4-hydrogen-high')
-    assert.equal(resLended.isFallback, false)
+    // Scenario 2 (No Lending): Specified preferredAccountId is regular account requesting gemini-4-hydrogen-high
+    const resCapable: CapableAccountResult | null = pool.getCapableAccount('gemini-4-hydrogen-high', regId)
+    assert.ok(resCapable, 'Expected a resolution: the pool has an entitled account for the model')
+    assert.equal('borrowedFrom' in resCapable, false, 'Borrowing is gone: no donor account may appear')
+    assert.equal(
+      resCapable.account.id,
+      privId,
+      'The entitled account itself serves the model; the unentitled preferred account is not kept as a shell',
+    )
+    assert.notEqual(resCapable.account.id, regId, 'The request may not stay on an account that cannot serve it')
+    assert.equal(resCapable.modelToUse, 'gemini-4-hydrogen-high')
+    assert.equal(resCapable.isFallback, false)
 
     // Scenario 3 (Universal Model No Lending): Specified preferredAccountId is regular account requesting gemini-4-hydrogen-sonar
     const resSonar: CapableAccountResult | null = pool.getCapableAccount('gemini-4-hydrogen-sonar', regId)
     assert.ok(resSonar, 'Expected valid CapableAccountResult for sonar')
     assert.equal(resSonar.account.id, regId)
-    assert.equal(resSonar.borrowedFrom, undefined, 'Universal model supported natively requires no lending')
+    assert.equal('borrowedFrom' in resSonar, false, 'Universal model supported natively requires no second account')
     assert.equal(resSonar.modelToUse, 'gemini-4-hydrogen-sonar')
     assert.equal(resSonar.isFallback, false)
 
@@ -237,7 +300,7 @@ test('4. getCapableAccount executes native direct, capability lending, universal
     const resFallback: CapableAccountResult | null = pool.getCapableAccount('gemini-4-hydrogen-high', regId)
     assert.ok(resFallback, 'Expected fallback CapableAccountResult when privileged account is in cooldown')
     assert.equal(resFallback.account.id, regId)
-    assert.equal(resFallback.borrowedFrom, undefined, 'Fallback does not borrow')
+    assert.equal('borrowedFrom' in resFallback, false, 'The fallback runs on the account itself')
     assert.equal(resFallback.modelToUse, 'gemini-4-hydrogen-sonar', 'Gracefully degrades to gemini-4-hydrogen-sonar')
     assert.equal(resFallback.isFallback, true, 'isFallback must be true')
 
@@ -387,11 +450,18 @@ test('7. modelEntitlementOf grants gemini-4-hydrogen-sonar to G4 (argon/hydrogen
   assert.equal(modelEntitlementOf(sonarOnlyAcc, 'google', 'gemini-4-hydrogen-medium').supported, false)
   assert.equal(modelEntitlementOf(sonarOnlyAcc, 'google', 'gemini-4-argon-high').supported, false)
 
-  // Non-G4 account is NOT entitled to gemini-4-hydrogen-sonar
-  assert.equal(modelEntitlementOf(legacyAcc, 'google', 'gemini-4-hydrogen-sonar').supported, false)
+  // A roster that publishes no gemini-4 entry says nothing about Gemini 4: it is UNKNOWN, so the
+  // account is allowed to serve the model (it demonstrably can upstream), instead of being denied.
+  const legacyUnknown = modelEntitlementOf(legacyAcc, 'google', 'gemini-4-hydrogen-sonar')
+  assert.equal(legacyUnknown.state, 'unknown')
+  assert.equal(legacyUnknown.known, false)
+  assert.equal(legacyUnknown.supported, true)
+  assert.equal(modelEntitlementOf(legacyAcc, 'google', 'gemini-4-hydrogen-high').supported, true)
+  // The unknown verdict must not leak into the published-evidence view used by the catalog.
+  assert.equal(hasNativeModelEntitlement(legacyAcc, 'gemini-4-hydrogen-sonar'), false)
 })
 
-test('8. getCapableAccount resolves gemini-4-hydrogen-sonar via G4 argon account directly and via lending', () => {
+test('8. getCapableAccount resolves gemini-4-hydrogen-sonar for a G4 argon account and for a roster that never published Gemini 4, without borrowing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-lending-sonar-'))
   try {
     const regId = 'acc-reg-38'
@@ -420,22 +490,27 @@ test('8. getCapableAccount resolves gemini-4-hydrogen-sonar via G4 argon account
     const directRes = pool.getCapableAccount('gemini-4-hydrogen-sonar', g4Id)
     assert.ok(directRes, 'G4 argon account must serve gemini-4-hydrogen-sonar directly')
     assert.equal(directRes.account.id, g4Id)
-    assert.equal(directRes.borrowedFrom, undefined)
+    assert.equal('borrowedFrom' in directRes, false)
     assert.equal(directRes.modelToUse, 'gemini-4-hydrogen-sonar')
     assert.equal(directRes.isFallback, false)
 
-    // Request with preferred non-G4 account -> must lend from G4 argon account, never return null
-    const lendRes = pool.getCapableAccount('gemini-4-hydrogen-sonar', regId)
-    assert.ok(lendRes, 'Non-G4 preferred account must borrow G4 argon account for gemini-4-hydrogen-sonar')
-    assert.equal(lendRes.account.id, regId)
-    assert.equal(lendRes.borrowedFrom?.id, g4Id)
-    assert.equal(lendRes.modelToUse, 'gemini-4-hydrogen-sonar')
-    assert.equal(lendRes.isFallback, false)
+    // Request with the non-G4 roster account: it publishes no gemini-4 entry, which is UNKNOWN (not
+    // denied), so it serves the model with its OWN credentials. No other account is attached.
+    const ownRes = pool.getCapableAccount('gemini-4-hydrogen-sonar', regId)
+    assert.ok(ownRes, 'A roster without gemini-4 must not be disqualified')
+    assert.equal('borrowedFrom' in ownRes, false, 'No donor account may appear in a resolution')
+    assert.equal(ownRes.account.id, regId, 'The requesting account serves it itself')
+    assert.equal(ownRes.modelToUse, 'gemini-4-hydrogen-sonar')
+    assert.equal(ownRes.isFallback, false)
 
-    // Auto-selection without preferred account -> must resolve G4 argon account
+    // Auto-selection without preferred account -> one single account is resolved, never a pair.
     const autoRes = pool.getCapableAccount('gemini-4-hydrogen-sonar')
-    assert.ok(autoRes, 'Auto-selection must resolve G4 argon account for gemini-4-hydrogen-sonar')
-    assert.equal(autoRes.account.id, g4Id)
+    assert.ok(autoRes, 'Auto-selection must resolve an account for gemini-4-hydrogen-sonar')
+    assert.equal('borrowedFrom' in autoRes, false)
+    assert.ok(
+      autoRes.account.id === g4Id || autoRes.account.id === regId,
+      `Resolved account ${autoRes.account.id} must be one of the pool accounts`,
+    )
     assert.equal(autoRes.modelToUse, 'gemini-4-hydrogen-sonar')
     assert.equal(autoRes.isFallback, false)
   } finally {

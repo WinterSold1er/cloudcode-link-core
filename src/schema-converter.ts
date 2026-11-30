@@ -92,12 +92,31 @@ function normalizeCustomToolType(value: unknown): unknown {
   return scalar
 }
 
+function unwrapNullableUnion(schema: Record<string, unknown>): Record<string, unknown> {
+  if (schema.type !== undefined) return schema
+  const branches = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : undefined
+  if (!branches) return schema
+  const nonNull = branches.filter(
+    (entry): entry is Record<string, unknown> => isRecord(entry) && entry.type !== 'null',
+  )
+  if (nonNull.length === 1) {
+    const { anyOf: _a, oneOf: _o, ...rest } = schema
+    return { ...nonNull[0], ...rest }
+  }
+  return schema
+}
+
 export function normalizeCustomToolSchema(schema: unknown): unknown {
   if (!schema || typeof schema !== 'object') return schema
   if (Array.isArray(schema)) return schema.map(normalizeCustomToolSchema)
 
+  const source = unwrapNullableUnion(schema as Record<string, unknown>)
   const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(schema)) {
+  for (const [key, value] of Object.entries(source)) {
     if (!CUSTOM_TOOL_SCHEMA_ALLOW.has(key)) continue
     if (key === 'type') {
       const normalizedType = normalizeCustomToolType(value)
@@ -126,12 +145,12 @@ export function normalizeCustomToolSchema(schema: unknown): unknown {
 
 /**
  * Convert ToolSchema to Gemini functionDeclarations.
- * Gemini models accept JSON Schema through parametersJsonSchema.
- * Claude and GPT-OSS use parameters with allowlist.
+ * All models (including Gemini, Claude, and GPT-OSS) use sanitized Protobuf-compatible
+ * `parameters` matching official agy 1.3.5 wire captures.
  */
 export function convertTools(
   tools: any[] | undefined,
-  useLegacyParameters = false,
+  _useLegacyParameters = true,
 ): { functionDeclarations: GeminiFunctionDeclaration[] }[] | undefined {
   if (!tools || tools.length === 0) return undefined
   return [
@@ -139,13 +158,11 @@ export function convertTools(
       functionDeclarations: tools.map((tool) => {
         const dereferenced = dereferenceSchema(tool.parameters)
         const rootObject = ensureRootObjectSchema(dereferenced)
-        const schema = stripMetaSchema(rootObject) as Record<string, unknown>
+        const stripped = stripMetaSchema(rootObject) as Record<string, unknown>
         return {
           name: tool.name,
           description: tool.description,
-          ...(useLegacyParameters
-            ? { parameters: normalizeCustomToolSchema(schema) as Record<string, unknown> }
-            : { parametersJsonSchema: schema }),
+          parameters: normalizeCustomToolSchema(stripped) as Record<string, unknown>,
         }
       }),
     },

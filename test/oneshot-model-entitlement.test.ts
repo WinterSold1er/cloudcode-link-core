@@ -6,6 +6,11 @@
  * request to a signed-in account that does not serve that model, and the turn died on a 403 that
  * was really a routing mistake. `src/host/adapter.ts` already passed the wire model; this pins the
  * same rule for the oneshot path.
+ *
+ * Entitlement is tri-state (`entitled` / `unknown` / `denied`): only a roster that PUBLISHES the
+ * requested model family and still refuses the model is `denied`, and only `denied` accounts may be
+ * routed around. A roster that never mentions the family is `unknown` and must be allowed to try —
+ * the last test in this file pins that.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -22,6 +27,14 @@ import { AccountPoolManager, modelEntitlementOf } from '../src/pool.ts'
 const REQUESTED_MODEL = 'gemini-4-hydrogen-high'
 /** A model the un-entitled account IS allowed to serve, so it stays a healthy account. */
 const FOREIGN_MODEL = 'claude-4.5-sonnet-thinking'
+/**
+ * Entitlement is decided per model family. A roster that publishes NO gemini-4 entry says nothing
+ * about Gemini 4 (`unknown` = allowed to try); a roster that publishes the family — through the
+ * sonar variant or through a `-disabled` marker — but not the requested ladder model is `denied`.
+ * The un-entitled accounts below therefore have to publish the family, or they would be allowed.
+ */
+const SONAR_MODEL = 'gemini-4-hydrogen-sonar'
+const UNSERVABLE_G4_MODEL = 'gemini-4-hydrogen-disabled'
 
 interface GenerateCall {
   authorization: string
@@ -93,7 +106,8 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
     const entitled = pool.createAccountSlot('acc-entitled')
 
     pool.updateAccountQuotas(unentitled.id, {
-      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }] },
+      // Publishes the gemini-4 family (sonar only) without covering the hydrogen ladder: `denied`.
+      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }, { modelId: SONAR_MODEL }] },
     })
     pool.updateAccountQuotas(entitled.id, {
       [family]: { remainingFraction: 0.9, models: [{ modelId: wireModel }] },
@@ -105,9 +119,14 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
     const upstream = await startUpstream()
     try {
       assert.equal(
-        modelEntitlementOf(pool.getAccount(unentitled.id)!, family, wireModel).supported,
-        false,
-        'the first account must genuinely lack the requested model, or the case proves nothing',
+        modelEntitlementOf(pool.getAccount(unentitled.id)!, family, wireModel).state,
+        'denied',
+        'the first account publishes the gemini-4 family but not the requested model, or the case proves nothing',
+      )
+      assert.equal(
+        modelEntitlementOf(pool.getAccount(unentitled.id)!, family, SONAR_MODEL).supported,
+        true,
+        'the denial is scoped to the ladder model, not to the whole account',
       )
       assert.equal(pool.selectAccount(family, wireModel)!.id, entitled.id)
 
@@ -145,9 +164,22 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
     const pool = new AccountPoolManager(dir)
     const only = pool.getAccounts()[0]!
     pool.updateAccountQuotas(only.id, {
-      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }] },
+      // The family is published (via an unservable marker) but nothing servable covers the model,
+      // so the account is `denied` for it AND for the sonar fallback: nothing may be dispatched.
+      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }, { modelId: UNSERVABLE_G4_MODEL }] },
     })
     pool.setMemoryToken(only.id, 'token-unentitled', Date.now() + 60_000)
+
+    assert.equal(
+      modelEntitlementOf(pool.getAccount(only.id)!, family, wireModel).state,
+      'denied',
+      'the family is published without covering the model',
+    )
+    assert.equal(
+      modelEntitlementOf(pool.getAccount(only.id)!, family, SONAR_MODEL).supported,
+      false,
+      'an unservable gemini-4 entry must not open the sonar fallback either',
+    )
 
     const upstream = await startUpstream()
     try {
@@ -172,7 +204,9 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
     const pool = new AccountPoolManager(dir)
     const only = pool.getAccounts()[0]!
     pool.updateAccountQuotas(only.id, {
-      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }] },
+      // The family is published (via an unservable marker) but nothing servable covers the model,
+      // so the account is `denied` for it AND for the sonar fallback: nothing may be dispatched.
+      [family]: { remainingFraction: 0.9, models: [{ modelId: FOREIGN_MODEL }, { modelId: UNSERVABLE_G4_MODEL }] },
     })
     // The account is fully signed in: a credential verdict on it would be false.
     pool.setMemoryToken(only.id, 'token-unentitled', Date.now() + 60_000)
@@ -184,6 +218,11 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
       status.reason,
       'model_not_available',
       'the pool must call this an entitlement fault, not an auth fault',
+    )
+    assert.equal(
+      pool.getFamilyStatus(family, SONAR_MODEL).suppressed,
+      true,
+      'the same roster denies the fallback model, so no substitution can rescue the request',
     )
 
     const upstream = await startUpstream()
@@ -203,6 +242,52 @@ describe('Oneshot account selection is model-aware (packages/core/src/oneshot.ts
         `a signed-in pool must not be reported as an auth failure, got: ${error}`,
       )
       assert.ok(!error.includes('/ccl auth'), `re-auth cannot fix this, so the message must not ask for it, got: ${error}`)
+    } finally {
+      await upstream.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('lets an account whose roster publishes no gemini-4 entry serve the requested model itself', async () => {
+    const wireModel = getAntigravityRequestModelId(REQUESTED_MODEL, undefined)
+    const family = modelFamilyOf(wireModel)
+    const dir = mkdtempSync(join(tmpdir(), 'oneshot-unknown-roster-'))
+    delete process.env.ANTIGRAVITY_TOKEN
+    const pool = new AccountPoolManager(dir)
+    const only = pool.getAccounts()[0]!
+    pool.updateAccountQuotas(only.id, {
+      // A roster of the shape the backend really publishes, with no gemini-4 entry at all:
+      // absence of data is `unknown`, and unknown must not disqualify the account.
+      [family]: {
+        remainingFraction: 0.9,
+        models: [
+          { modelId: FOREIGN_MODEL },
+          { modelId: 'gemini-2.5-pro' },
+          { modelId: 'gemini-2.5-flash' },
+          { modelId: 'gemini-3.1-flash-lite' },
+        ],
+      },
+    })
+    pool.setMemoryToken(only.id, 'token-unknown-roster', Date.now() + 60_000)
+
+    assert.equal(modelEntitlementOf(pool.getAccount(only.id)!, family, wireModel).state, 'unknown')
+    assert.equal(modelEntitlementOf(pool.getAccount(only.id)!, family, wireModel).supported, true)
+    assert.equal(pool.selectAccount(family, wireModel)?.id, only.id, 'an unknown roster stays schedulable')
+
+    const upstream = await startUpstream()
+    try {
+      const result = await runAgyOnce(
+        { cfg: () => defaultConfig(), pool, endpointCandidates: [upstream.endpoint] },
+        { prompt: 'Say hi', model: REQUESTED_MODEL },
+      )
+      assert.equal(result.ok, true, `an unknown roster must be allowed to try: ${result.error ?? ''}`)
+      assert.equal(upstream.calls.length, 1, 'exactly one generation request must be dispatched')
+      assert.equal(upstream.calls[0]!.model, wireModel, 'the requested model is sent as-is, not substituted')
+      assert.equal(
+        upstream.calls[0]!.authorization,
+        'Bearer token-unknown-roster',
+        'the account serves the model with its own credential',
+      )
     } finally {
       await upstream.close()
       rmSync(dir, { recursive: true, force: true })
