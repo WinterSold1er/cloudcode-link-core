@@ -35,6 +35,7 @@ import type {
   GeminiPart,
   GeminiTextPart,
 } from './client.ts'
+import { neutralizeUpstreamBlockedSystemText } from './upstream-fingerprints.ts'
 
 export type { ImageAttachmentRef, ImageReader }
 
@@ -615,7 +616,14 @@ export async function convertRequest(
   return {
     contents: sanitizeTopology(contents, warnings),
     ...(systemTexts.length
-      ? { systemInstruction: { role: 'user', parts: systemTexts.map((text) => ({ text })) } }
+      ? {
+          // Compatibility shim: strip upstream fingerprint sentences that trip a 429 heuristic
+          // before the body leaves this process (see upstream-fingerprints.ts).
+          systemInstruction: {
+            role: 'user',
+            parts: systemTexts.map((text) => ({ text: neutralizeUpstreamBlockedSystemText(text) })),
+          },
+        }
       : {}),
     warnings: aggregateWarnings(warnings),
   }

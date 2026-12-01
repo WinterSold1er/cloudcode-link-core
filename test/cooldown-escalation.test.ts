@@ -334,3 +334,193 @@ test('R4: getFamilyStatus carries the live absolute deadline next to resetInMs',
     cleanup()
   }
 })
+
+// ---------------------------------------------------------------------------
+// Incident 2026-12-01: an upstream 429 that carries NO reset hint — no
+// `retry-after` header and no `retryDelay` / `quotaResetDelay` in the body — used to open the
+// 15-minute default window on the exact wire model, for every effort tier of every account.
+// A short upstream burst therefore became a 15-minute outage even though every account still
+// reported `remainingFraction` ≈ 1 and all cooldowns were naturally expired 20 minutes later.
+// A 429 classified as `failureKind: 'rate_limit'` now opens a short probe window and keeps the
+// fixed-window escalation; an upstream hint still wins, but is clamped into [5s, maxCooldownMs].
+// ---------------------------------------------------------------------------
+
+/** The exact 429 body from the incident: RESOURCE_EXHAUSTED, no retryDelay/quotaResetDelay. */
+const UNHINTED_429_BODY =
+  '{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}'
+
+const PROBE_MS = 60_000
+const HINT_FLOOR_MS = 5_000
+const MAX_COOLDOWN_MS = 60 * MIN
+
+function recordUnhinted429(
+  pool: AccountPoolManager,
+  accountId: string,
+  modelId: string,
+  retryAfterMs?: number,
+) {
+  pool.recordFailure(accountId, 'google', UNHINTED_429_BODY, retryAfterMs, {
+    modelId,
+    failureKind: 'rate_limit',
+  })
+  const acc = pool.getAccount(accountId)
+  assert.ok(acc, `account ${accountId} missing`)
+  const cd = acc.modelCooldowns?.[modelId]
+  assert.ok(cd, `429 wrote no model cooldown for ${modelId}`)
+  return cd
+}
+
+test('R6: an unhinted 429 opens a 60s probe window and still escalates', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-probe')
+    const modelId = 'gemini-4-hydrogen-high'
+
+    const first = recordUnhinted429(pool, acc.id, modelId)
+    assert.equal(first.consecutiveFailures, 1)
+    const anchor = first.escalationAnchor
+    assert.equal(typeof anchor, 'number', 'window anchor recorded')
+    assert.equal(first.cooldownUntil - anchor!, PROBE_MS, 'first unhinted 429 window is 60s, not 15min')
+    assert.ok(first.cooldownUntil < Date.now() + 15 * MIN, 'probe window stays far below the 15min default')
+
+    const second = recordUnhinted429(pool, acc.id, modelId)
+    assert.equal(second.consecutiveFailures, 2)
+    assert.equal(second.escalationAnchor, anchor, 'anchor stays fixed while escalating')
+    assert.equal(second.cooldownUntil - anchor!, 2 * PROBE_MS, 'second failure doubles the probe window')
+
+    const third = recordUnhinted429(pool, acc.id, modelId)
+    assert.equal(third.cooldownUntil - anchor!, 3 * PROBE_MS)
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: four unhinted 429s stay near probe x4 instead of locking the model for 15min', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-four')
+    const modelId = 'gemini-4-hydrogen-medium'
+
+    let cd = recordUnhinted429(pool, acc.id, modelId)
+    for (let i = 2; i <= 4; i++) cd = recordUnhinted429(pool, acc.id, modelId)
+
+    assert.equal(cd.consecutiveFailures, 4)
+    const windowMs = cd.cooldownUntil - cd.escalationAnchor!
+    assert.equal(windowMs, 4 * PROBE_MS, 'four failures escalate to 240s, never 15min')
+    assert.ok(windowMs <= Math.max(90_000, 4 * PROBE_MS), 'bounded by max(90s, probe x4)')
+    assert.ok(windowMs < 15 * MIN, 'far below the pre-fix 15min lock')
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: an unhinted 429 burst across 5 accounts x 4 effort tiers never locks past ~4min', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const accounts = Array.from({ length: 5 }, (_, i) => pool.createAccountSlot(`R6-burst-${i}`))
+    const tiers = [
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-low',
+      'gemini-4-hydrogen-sonar',
+    ]
+
+    const before = Date.now()
+    for (const acc of accounts) {
+      for (const modelId of tiers) recordUnhinted429(pool, acc.id, modelId)
+    }
+
+    // The incident shape: every account × every effort tier got one unhinted 429. The longest
+    // cooldown must stay near the probe window, nowhere near the old 15-minute lock.
+    let longest = 0
+    for (const acc of accounts) {
+      for (const modelId of tiers) {
+        const cd = pool.getAccount(acc.id)!.modelCooldowns![modelId]!
+        const remaining = cd.cooldownUntil - before
+        assert.ok(remaining > 0, `${acc.id}/${modelId} must cool down`)
+        assert.ok(
+          remaining <= Math.max(90_000, 4 * PROBE_MS) + 500,
+          `${acc.id}/${modelId} locked for ${remaining}ms, expected <= ~4min`,
+        )
+        longest = Math.max(longest, remaining)
+      }
+    }
+    assert.ok(longest < 15 * MIN, `longest burst cooldown ${longest}ms must stay far below 15min`)
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: an upstream retryDelay hint (30s) still wins over the probe window', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-hint')
+    const modelId = 'gemini-4-hydrogen-high'
+
+    const before = Date.now()
+    const cd = recordUnhinted429(pool, acc.id, modelId, 30_000)
+    const windowMs = cd.cooldownUntil - before
+    assert.ok(windowMs >= 30_000, `hint must not be shortened, got ${windowMs}ms`)
+    assert.ok(windowMs <= 30_000 + 500, `hint must be honoured as-is, got ${windowMs}ms`)
+    assert.notEqual(windowMs, PROBE_MS, 'hint path does not fall back to the probe window')
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: an oversized upstream hint (7200s) is clamped to maxCooldownMs', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-clamp')
+    const modelId = 'gemini-4-hydrogen-low'
+
+    const before = Date.now()
+    const cd = recordUnhinted429(pool, acc.id, modelId, 7_200_000)
+    const windowMs = cd.cooldownUntil - before
+    assert.ok(windowMs <= MAX_COOLDOWN_MS + 500, `oversized hint clamped to 60min, got ${windowMs}ms`)
+    assert.ok(windowMs >= MAX_COOLDOWN_MS - 500, `clamp keeps the 60min ceiling, got ${windowMs}ms`)
+    assert.ok(windowMs < 7_200_000, 'the raw two-hour hint is not honoured')
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: a sub-second upstream hint is floored to 5s to avoid a retry storm', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-floor')
+    const modelId = 'gemini-4-hydrogen-sonar'
+
+    const before = Date.now()
+    const cd = recordUnhinted429(pool, acc.id, modelId, 1_000)
+    const windowMs = cd.cooldownUntil - before
+    assert.ok(windowMs >= HINT_FLOOR_MS, `hint floored to 5s, got ${windowMs}ms`)
+    assert.ok(windowMs <= HINT_FLOOR_MS + 500, `floor is the 5s minimum, got ${windowMs}ms`)
+  } finally {
+    cleanup()
+  }
+})
+
+test('R6: a non-rate-limit model failure keeps the 15min default cooldown', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    const pool = new AccountPoolManager(dir)
+    const acc = pool.createAccountSlot('R6-generic')
+    const modelId = 'gemini-4-hydrogen-high'
+
+    const before = Date.now()
+    pool.recordFailure(acc.id, 'google', 'upstream stream closed unexpectedly', undefined, { modelId })
+    const cd = pool.getAccount(acc.id)!.modelCooldowns![modelId]!
+    const windowMs = cd.cooldownUntil - before
+    assert.ok(windowMs >= 15 * MIN - 500, `generic failures keep the 15min default, got ${windowMs}ms`)
+    assert.ok(windowMs <= 15 * MIN + 500, `first generic failure is one default window, got ${windowMs}ms`)
+  } finally {
+    cleanup()
+  }
+})

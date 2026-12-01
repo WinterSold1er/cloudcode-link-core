@@ -357,6 +357,7 @@ export async function runAgyOnce(
             modelId: info.modelId,
             quotaExhausted: info.quotaExhausted,
             resetTime: info.resetTime,
+            failureKind: 'rate_limit',
           })
         } else if (status === 401) {
           deps.pool.markAuthRequired(account.id, `Auth failed (401): ${errText}`)
@@ -390,6 +391,7 @@ export async function runAgyOnce(
               deps.pool.recordFailure(account.id, family, 'rate_limited', undefined, {
                 modelId: wireModel,
                 quotaExhausted: /QUOTA_EXHAUSTED|quota/i.test(errMsg),
+                failureKind: 'rate_limit',
               })
             } else {
               deps.pool.recordFailure(account.id, family, errMsg, undefined, {

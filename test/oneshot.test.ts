@@ -123,6 +123,8 @@ describe('Oneshot & File Inlining', () => {
         modelId: 'gemini-3.7-flash',
         quotaExhausted: true,
         resetTime: resetIso,
+        // New contract: a 429 is classified so the pool applies the rate-limit cooldown policy.
+        failureKind: 'rate_limit',
       })
 
       const persisted = JSON.parse(readFileSync(join(dir, 'pool.json'), 'utf8'))
@@ -185,6 +187,8 @@ describe('Oneshot & File Inlining', () => {
         modelId: 'gemini-3.7-flash-low',
         quotaExhausted: false,
         resetTime: undefined,
+        // New contract: a 429 is classified so the pool applies the rate-limit cooldown policy.
+        failureKind: 'rate_limit',
       })
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -320,6 +324,8 @@ describe('Oneshot & File Inlining', () => {
       assert.deepEqual(calls[0]![4], {
         modelId: 'gemini-3.7-flash-low',
         quotaExhausted: true,
+        // New contract: a rate-limit stream error is classified like an HTTP 429.
+        failureKind: 'rate_limit',
       })
     } finally {
       rmSync(dir, { recursive: true, force: true })

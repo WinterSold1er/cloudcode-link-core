@@ -13,7 +13,7 @@ import {
   type CoreConfig,
 } from './types/config-types.ts'
 import { modelFamilyOf, type ManagedAccount, type ModelFamily } from './types/pool-types.ts'
-import type { AccountPoolManager } from './pool.ts'
+import type { AccountPoolManager, RecordFailureOptions } from './pool.ts'
 import type { QuotaService } from './quota.ts'
 import {
   defaultEffortFor,
@@ -533,13 +533,14 @@ export class AgyAdapter {
                     family: ModelFamily,
                     reason: string,
                     retryAfterMs?: number | string,
-                    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+                    opts?: RecordFailureOptions,
                   ): void
                 }
                 pool.recordFailure(account.id, family, 'rate_limited', retryAfterMs, {
                   modelId: wireModel,
                   quotaExhausted,
                   resetTime,
+                  failureKind: 'rate_limit',
                 })
               }
               if (!hasEmitted && attempt < maxAttempts) {
@@ -614,13 +615,14 @@ export class AgyAdapter {
                     family: ModelFamily,
                     reason: string,
                     retryAfterMs?: number | string,
-                    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+                    opts?: RecordFailureOptions,
                   ): void
                 }
                 pool.recordFailure(account.id, family, 'rate_limited', retryAfterMs, {
                   modelId: wireModel,
                   quotaExhausted,
                   resetTime,
+                  failureKind: 'rate_limit',
                 })
               }
             }

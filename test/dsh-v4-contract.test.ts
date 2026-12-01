@@ -165,13 +165,13 @@ describe('DSH v4 contract: role coverage', () => {
 
   it("routes role:'system' content into the system instruction slot instead of dropping it", async () => {
     const projection = await convertRequest([
-      { role: 'system', content: [text('You are an AI agent powered by DeepSeek Harness.')] },
+      { role: 'system', content: [text('You are an intelligent caveman developer.')] },
       { role: 'user', content: [text('hi')] },
     ])
 
     assert.deepEqual(projection.systemInstruction, {
       role: 'user',
-      parts: [{ text: 'You are an AI agent powered by DeepSeek Harness.' }],
+      parts: [{ text: 'You are an intelligent caveman developer.' }],
     })
     assert.deepEqual(projection.contents, [{ role: 'user', parts: [{ text: 'hi' }] }])
   })

@@ -18,6 +18,7 @@
 
 import { pipeline, Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
+import { existsSync, appendFileSync } from 'node:fs'
 import {
   EnvHttpProxyAgent,
   ProxyAgent,
@@ -265,7 +266,7 @@ function toWebReadableStream(source: Readable, gunzip: boolean): ReadableStream<
 }
 
 /** fetch()-compatible wrapper honoring env proxies, or an explicit per-account proxy URL. */
-export async function agyFetch(url: string, init: AgyFetchOptions = {}, proxyUrl?: string): Promise<Response> {
+async function agyFetchInner(url: string, init: AgyFetchOptions = {}, proxyUrl?: string): Promise<Response> {
   let signal: AbortSignal | undefined = init.signal ?? undefined
   if (!signal && init.timeoutMs !== null && init.timeoutMs !== 0) {
     const isStream = url.includes('streamGenerateContent')
@@ -343,4 +344,91 @@ export async function agyFetch(url: string, init: AgyFetchOptions = {}, proxyUrl
   })
 
   return response
+}
+
+// ---------------------------------------------------------------------------
+// Optional upstream-request tracing (opt-in, off by default, zero impact).
+// Enabled by the presence of the sentinel file below; when absent agyFetch
+// performs exactly the same work as before. Logs are appended as JSONL.
+// ---------------------------------------------------------------------------
+
+const TRACE_SENTINEL = '/tmp/dsh-cloudcode-trace.on'
+const TRACE_LOG = '/tmp/dsh-cloudcode-trace.jsonl'
+
+function traceEnabled(): boolean {
+  try {
+    return existsSync(TRACE_SENTINEL)
+  } catch {
+    // Any filesystem error just means "tracing off" — never fail a request.
+    return false
+  }
+}
+
+function traceBodyBytes(body: AgyFetchOptions['body']): number | null {
+  if (body === null || body === undefined) return null
+  if (typeof body === 'string') return Buffer.byteLength(body)
+  if (Buffer.isBuffer(body)) return body.byteLength
+  if (body instanceof ArrayBuffer) return body.byteLength
+  if (ArrayBuffer.isView(body)) return body.byteLength
+  if (body instanceof URLSearchParams) return Buffer.byteLength(body.toString())
+  // Streams and unknown shapes have no cheap byte count.
+  return null
+}
+
+function writeTraceLine(line: Record<string, unknown>): void {
+  try {
+    appendFileSync(TRACE_LOG, JSON.stringify(line) + '\n')
+  } catch {
+    // Intentionally ignore: a logging failure must never break the request.
+  }
+}
+
+export async function agyFetch(url: string, init: AgyFetchOptions = {}, proxyUrl?: string): Promise<Response> {
+  if (!traceEnabled()) {
+    return agyFetchInner(url, init, proxyUrl)
+  }
+
+  const start = Date.now()
+  const method = (init.method ?? 'GET').toUpperCase()
+  writeTraceLine({
+    phase: 'call',
+    ts: new Date().toISOString(),
+    method,
+    url,
+    bodyBytes: traceBodyBytes(init.body),
+  })
+
+  try {
+    const res = await agyFetchInner(url, init, proxyUrl)
+    const ms = Date.now() - start
+    const line: Record<string, unknown> = {
+      phase: 'result',
+      ts: new Date().toISOString(),
+      url,
+      status: res.status,
+      ms,
+    }
+    if (res.status >= 400) {
+      try {
+        // Read the error body only for failing requests, and never let snippet
+        // extraction throw or consume the caller's stream.
+        const snippet = await res.clone().text()
+        line.snippet = snippet.slice(0, 400)
+      } catch {
+        // Intentionally ignore: snippet is best-effort.
+      }
+    }
+    writeTraceLine(line)
+    return res
+  } catch (err) {
+    const ms = Date.now() - start
+    writeTraceLine({
+      phase: 'error',
+      ts: new Date().toISOString(),
+      url,
+      ms,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    throw err
+  }
 }

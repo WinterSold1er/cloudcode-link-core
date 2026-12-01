@@ -67,6 +67,45 @@ export const MODEL_UNSUPPORTED_COOLDOWN_MS = 5 * 60_000
 export const MODEL_UNSUPPORTED_MAX_COOLDOWN_MS = 30 * 60_000
 
 /**
+ * First cooldown window for an upstream rate limit that carried NO reset hint — no `retry-after`
+ * header and no `retryDelay` / `quotaResetDelay` field in the 429 body.
+ *
+ * Google CloudCode emits exactly this shape for short-lived throttles. The incident that
+ * motivated this constant (2026-12-01) was a burst of 429 `RESOURCE_EXHAUSTED` responses while
+ * every account still reported `remainingFraction` ≈ 1 and no hint was present. Feeding those
+ * failures into `defaultCooldownMs` (15 min) turned a short burst into a 15-minute outage for
+ * every account × effort tier. 60 s is long enough for a real burst to drain and short enough to
+ * probe the account again; escalation is unchanged, so sustained failure still grows
+ * 60 s → 120 s → 180 s … up to `maxCooldownMs`.
+ */
+export const UNHINTED_RATE_LIMIT_COOLDOWN_MS = 60_000
+
+/**
+ * Lower bound for an upstream-supplied rate-limit reset hint (`retry-after` / `retryDelay`).
+ * Upstream occasionally reports a zero or near-zero window; honouring it verbatim would retry an
+ * account that just failed almost immediately, so hints are floored to this value. The upper
+ * bound is `maxCooldownMs`.
+ */
+export const MIN_RATE_LIMIT_HINT_COOLDOWN_MS = 5_000
+
+/**
+ * Classification of a `recordFailure` call for the parts of the cooldown policy that depend on the
+ * failure class. Only `rate_limit` selects the short unhinted probe window and clamps upstream
+ * hints; auth failures never reach `recordFailure` (they call `markAuthRequired`), and generic
+ * stream errors keep the `defaultCooldownMs` policy.
+ */
+export type RecordFailureKind = 'rate_limit'
+
+export interface RecordFailureOptions {
+  /** Exact wire model id when the failure is model-scoped (429 / quota exhaustion). */
+  modelId?: string
+  quotaExhausted?: boolean
+  resetTime?: string
+  /** Set for HTTP 429 / rate-limit stream errors; selects the rate-limit cooldown policy. */
+  failureKind?: RecordFailureKind
+}
+
+/**
  * Escalation ladder for repeated 403s on one (account, model base): the window doubles per strike
  * — 5 min, 10 min, 20 min — and then holds at {@link MODEL_UNSUPPORTED_MAX_COOLDOWN_MS}.
  * The exponent is clamped so a pathological strike count cannot overflow into a negative window.
@@ -977,7 +1016,7 @@ export class AccountPoolManager {
     family: ModelFamily,
     reason: string,
     serverResetTime?: string | number,
-    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+    opts?: RecordFailureOptions,
   ): void {
     const acc = this.getAccount(id)
     if (!acc) return
@@ -1003,12 +1042,24 @@ export class AccountPoolManager {
       prev.cooldownUntil <= now
     const failures = windowExpired ? 1 : prevFailures + 1
     const escalationAnchor = windowExpired ? now : deriveEscalationAnchor(prev as FamilyCooldownState, prevFailures, this.data)
-    const localDeadline = escalationAnchor + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+    // A rate limit with no upstream hint opens a short probe window; every other failure keeps
+    // `defaultCooldownMs`. Escalation multiplies the base window and still caps at `maxCooldownMs`.
+    const rateLimited = opts?.failureKind === 'rate_limit'
+    const baseWindowMs = rateLimited ? UNHINTED_RATE_LIMIT_COOLDOWN_MS : this.data.defaultCooldownMs
+    const localDeadline = escalationAnchor + Math.min(baseWindowMs * failures, this.data.maxCooldownMs)
+
+    // Upstream hints win for rate limits, but a zero/near-zero hint would retry an account that
+    // just failed immediately, and an oversized one would lock it past the pool ceiling — clamp
+    // both ends. Non-rate-limit failures keep the legacy hint semantics untouched.
+    const clampHint = (hintMs: number): number =>
+      rateLimited
+        ? Math.min(Math.max(hintMs, MIN_RATE_LIMIT_HINT_COOLDOWN_MS), this.data.maxCooldownMs)
+        : hintMs
 
     let cooldownUntil: number
     if (typeof serverResetTime === 'number') {
       if (Number.isFinite(serverResetTime) && serverResetTime > 0) {
-        cooldownUntil = now + serverResetTime
+        cooldownUntil = now + clampHint(serverResetTime)
       } else {
         cooldownUntil = localDeadline
       }
@@ -1019,12 +1070,12 @@ export class AccountPoolManager {
       if (resetStr && !parsedDuration) {
         const parsed = Date.parse(resetStr)
         if (!Number.isNaN(parsed) && parsed > now) {
-          cooldownUntil = parsed + 10_000 // 10s safety buffer
+          cooldownUntil = now + clampHint(parsed - now + 10_000) // 10s safety buffer
         } else {
           cooldownUntil = localDeadline
         }
       } else if (parsedDuration && parsedDuration > 0) {
-        cooldownUntil = now + parsedDuration + 10_000
+        cooldownUntil = now + clampHint(parsedDuration + 10_000)
       } else {
         cooldownUntil = localDeadline
       }

@@ -28,7 +28,7 @@ function makeMockPool(opts: {
     family: ModelFamily
     reason: string
     retryAfterMs?: number | string
-    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string }
+    opts?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string; failureKind?: 'rate_limit' }
   }> = []
   const markAuthRequiredCalls: Array<{ id: string; reason: string }> = []
   const recordSuccessCalls: Array<{ id: string; family: ModelFamily }> = []
@@ -56,7 +56,7 @@ function makeMockPool(opts: {
       family: ModelFamily,
       reason: string,
       retryAfterMs?: number | string,
-      extra?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string },
+      extra?: { modelId?: string; quotaExhausted?: boolean; resetTime?: string; failureKind?: 'rate_limit' },
     ) => {
       recordFailureCalls.push({ id, family, reason, retryAfterMs, opts: extra })
     },
@@ -216,6 +216,7 @@ test('AgyAdapter.stream passes parsed 429 metadata to pool.recordFailure', async
       assert.equal(call.opts?.quotaExhausted, true)
       assert.equal(call.opts?.resetTime, futureIso)
       assert.ok(call.opts?.modelId)
+      assert.equal(call.opts?.failureKind, 'rate_limit', '429 is classified so the short probe window applies')
       assert.equal(chunks.at(-1)?.type, 'finish')
     },
   )
@@ -265,6 +266,7 @@ test('AgyAdapter.stream records pool failure on SSE finish error for rate-limit 
         assert.equal(recordFailureCalls[0]!.reason, 'rate_limited')
         assert.equal(recordFailureCalls[0]!.retryAfterMs, 45_000)
         assert.equal(recordFailureCalls[0]!.opts?.quotaExhausted, true)
+        assert.equal(recordFailureCalls[0]!.opts?.failureKind, 'rate_limit')
       },
     )
   }
