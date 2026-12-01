@@ -6,7 +6,7 @@ import type {
 } from './types/protocol.ts'
 import {
   PROVIDER_ID,
-  formatDuration,
+  formatResetSentence,
   looksLikeAuthFailure,
   looksLikeRateLimit,
   parseResetDurationMs,
@@ -383,9 +383,7 @@ export class AgyAdapter {
         if (!account && this.deps.pool && !process.env.ANTIGRAVITY_TOKEN?.trim()) {
           const status = this.deps.pool.getFamilyStatus(family)
           if (status.suppressed) {
-            const resetMsg = status.resetInMs && status.resetInMs > 0
-              ? ` Resets in ${formatDuration(status.resetInMs)}.`
-              : ''
+            const resetMsg = formatResetSentence(status)
             const suppressedMsg =
               status.reason === 'rate_limited'
                 ? `Antigravity rate limited for model family '${family}'.${resetMsg}`
@@ -646,9 +644,7 @@ export class AgyAdapter {
         if (this.deps.pool) {
           const status = this.deps.pool.getFamilyStatus(family)
           if (status.suppressed) {
-            const resetMsg = status.resetInMs && status.resetInMs > 0
-              ? ` Resets in ${formatDuration(status.resetInMs)}.`
-              : ''
+            const resetMsg = formatResetSentence(status)
             yield {
               type: 'finish',
               reason: {

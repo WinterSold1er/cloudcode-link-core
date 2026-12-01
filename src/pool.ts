@@ -140,6 +140,40 @@ export function modelBaseOf(modelId: string): string {
   }
 }
 
+/**
+ * The four rungs of the Gemini 4 effort ladder, highest to lowest. Sonar is deliberately absent:
+ * it is a fixed wire id with no effort ladder of its own, so it is never a rung or a fallback of
+ * one. `minimal`/`none`/`off` and friends are NOT rungs: the ladder only covers the four variants
+ * this pool serves, and anything outside it is left to the sonar fallback.
+ */
+export const G4_EFFORT_LADDER = ['xhigh', 'high', 'medium', 'low'] as const
+
+/**
+ * The lower rungs of the requested Gemini 4 effort variant, in ladder order (highest first), or
+ * null when the requested model is not a four-rung Gemini 4 effort variant (no ladder applies).
+ *
+ * `gemini-4-hydrogen-xhigh` -> ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium',
+ * 'gemini-4-hydrogen-low'] (xhigh is the top rung, so everything below it is offered)
+ * `gemini-4-hydrogen-high` -> ['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low']
+ * `gemini-4-hydrogen-medium` -> ['gemini-4-hydrogen-low']
+ * `gemini-4-hydrogen-low` -> [] (the ladder ends at `low`: nothing lower is ever constructed)
+ * `gemini-4-hydrogen-sonar` -> null (sonar is a fixed wire id, not a rung of the ladder)
+ * `claude-sonnet-4-6` -> null (not Gemini 4)
+ * `gemini-4-hydrogen` -> null (no requested effort to step down from)
+ */
+export function effortFallbackVariants(requested: string): string[] | null {
+  const id = requested.trim().toLowerCase()
+  if (!isGemini4Model(id) || id === G4_SONAR_MODEL) return null
+  const base = modelBaseOf(id)
+  if (base === id) return null
+  for (let i = 0; i < G4_EFFORT_LADDER.length; i += 1) {
+    if (id === `${base}-${G4_EFFORT_LADDER[i]}`) {
+      return G4_EFFORT_LADDER.slice(i + 1).map((effort) => `${base}-${effort}`)
+    }
+  }
+  return null
+}
+
 /** False for ids the backend marks as not serviceable (`...-disabled`). */
 export function isServableModelId(modelId: string): boolean {
   const id = modelId.trim().toLowerCase()
@@ -239,6 +273,22 @@ function modelCooldownKeys(wireModel: string): string[] {
   const exact = wireModel.trim().toLowerCase()
   const base = modelBaseOf(wireModel)
   return base === exact ? [exact] : [base, exact]
+}
+
+/**
+ * Recover the escalation-window anchor for an existing cooldown entry.
+ *
+ * Entries written by `recordFailure` record `escalationAnchor` explicitly; legacy entries written
+ * before that field existed fall back to the last write time (`updatedAt`), and failing that to
+ * the stored deadline minus the local cooldown the previous failure computed. Both derivations
+ * resolve to the same instant for well-formed legacy records, so the anchor never moves into the
+ * future and the next failure inside the window can only be counted, never fabricated.
+ */
+function deriveEscalationAnchor(prev: FamilyCooldownState, failures: number, data: AccountPoolData): number {
+  if (typeof prev.escalationAnchor === 'number' && Number.isFinite(prev.escalationAnchor)) return prev.escalationAnchor
+  if (typeof prev.updatedAt === 'number' && Number.isFinite(prev.updatedAt)) return prev.updatedAt
+  const windowMs = Math.min(data.defaultCooldownMs * Math.max(failures, 1), data.maxCooldownMs)
+  return prev.cooldownUntil - windowMs
 }
 
 /**
@@ -932,16 +982,35 @@ export class AccountPoolManager {
     const acc = this.getAccount(id)
     if (!acc) return
 
+    const now = Date.now()
     const modelId = opts?.modelId?.trim()
     const prev = modelId ? acc.modelCooldowns?.[modelId] : acc.cooldowns[family]
-    const failures = (prev?.consecutiveFailures ?? 0) + 1
+
+    // R1/R2: failures are counted per FIXED escalation window, not per failure.
+    // - Window expired (or absent): the counter resets to 1 and a new window opens anchored at
+    //   `now`, so a recovered account never inherits a stale 30/45/60-minute count.
+    // - Window active: the deadline is anchored at the window's first failure time (recorded in
+    //   `escalationAnchor`), never re-derived from the last failure time, so repeated failures
+    //   converge to `anchor + maxCooldownMs` instead of sliding the window forward forever.
+    const prevFailures =
+      typeof prev?.consecutiveFailures === 'number' && Number.isFinite(prev.consecutiveFailures)
+        ? prev.consecutiveFailures
+        : 0
+    const windowExpired =
+      !prev ||
+      typeof prev.cooldownUntil !== 'number' ||
+      !Number.isFinite(prev.cooldownUntil) ||
+      prev.cooldownUntil <= now
+    const failures = windowExpired ? 1 : prevFailures + 1
+    const escalationAnchor = windowExpired ? now : deriveEscalationAnchor(prev as FamilyCooldownState, prevFailures, this.data)
+    const localDeadline = escalationAnchor + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
 
     let cooldownUntil: number
     if (typeof serverResetTime === 'number') {
       if (Number.isFinite(serverResetTime) && serverResetTime > 0) {
-        cooldownUntil = Date.now() + serverResetTime
+        cooldownUntil = now + serverResetTime
       } else {
-        cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+        cooldownUntil = localDeadline
       }
     } else {
       const resetStr = serverResetTime ?? opts?.resetTime
@@ -949,15 +1018,15 @@ export class AccountPoolManager {
 
       if (resetStr && !parsedDuration) {
         const parsed = Date.parse(resetStr)
-        if (!Number.isNaN(parsed) && parsed > Date.now()) {
+        if (!Number.isNaN(parsed) && parsed > now) {
           cooldownUntil = parsed + 10_000 // 10s safety buffer
         } else {
-          cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+          cooldownUntil = localDeadline
         }
       } else if (parsedDuration && parsedDuration > 0) {
-        cooldownUntil = Date.now() + parsedDuration + 10_000
+        cooldownUntil = now + parsedDuration + 10_000
       } else {
-        cooldownUntil = Date.now() + Math.min(this.data.defaultCooldownMs * failures, this.data.maxCooldownMs)
+        cooldownUntil = localDeadline
       }
     }
 
@@ -968,7 +1037,8 @@ export class AccountPoolManager {
         until: cooldownUntil,
         reason,
         consecutiveFailures: failures,
-        updatedAt: Date.now(),
+        escalationAnchor,
+        updatedAt: now,
       }
       if (opts?.quotaExhausted) {
         acc.modelQuotas ??= {}
@@ -985,7 +1055,8 @@ export class AccountPoolManager {
         until: cooldownUntil,
         reason,
         consecutiveFailures: failures,
-        updatedAt: Date.now(),
+        escalationAnchor,
+        updatedAt: now,
       }
       if (opts?.quotaExhausted) {
         acc.quotas[family] = {
@@ -1040,6 +1111,9 @@ export class AccountPoolManager {
       reason: state.reason,
       consecutiveFailures: state.consecutiveFailures,
       strike: state.strike,
+      // Honest window anchor for this 403 quarantine: keeps a later `recordFailure` from
+      // mis-deriving the window start from a legacy entry.
+      escalationAnchor: now,
       updatedAt: now,
     }
     // Opportunistic GC: a long-lived pool must not keep every 403 verdict it has ever seen. The
@@ -1341,7 +1415,12 @@ export class AccountPoolManager {
     return nextAccount
   }
 
-  getEarliestResetCountdown(family: ModelFamily, wireModel?: string): number | null {
+  /**
+   * Absolute wall-clock ms when the pool is expected to reset — the earliest live deadline across
+   * candidate accounts (per-account/per-model cooldowns plus quota reset anchors), or null.
+   * `getEarliestResetCountdown` is the relative convenience view of this value.
+   */
+  getEarliestResetAt(family: ModelFamily, wireModel?: string): number | null {
     const now = Date.now()
     const modelKey = wireModel?.trim()
     let earliest: number | null = null
@@ -1393,7 +1472,13 @@ export class AccountPoolManager {
         }
       }
     }
-    return earliest !== null ? Math.max(0, earliest - now) : null
+    return earliest
+  }
+
+  getEarliestResetCountdown(family: ModelFamily, wireModel?: string): number | null {
+    const at = this.getEarliestResetAt(family, wireModel)
+    if (at === null) return null
+    return Math.max(0, at - Date.now())
   }
 
   /**
@@ -1405,22 +1490,22 @@ export class AccountPoolManager {
   getFamilyStatus(family: ModelFamily, wireModel?: string): FamilyStatus {
     const accounts = this.data.accounts
     if (accounts.length === 0) {
-      return { hasAccount: false, suppressed: false, reason: 'no_accounts', resetInMs: null }
+      return { hasAccount: false, suppressed: false, reason: 'no_accounts', resetInMs: null, resetAtMs: null }
     }
 
     const enabledAccounts = accounts.filter((a) => a.enabled)
     if (enabledAccounts.length === 0) {
-      return { hasAccount: false, suppressed: false, reason: 'disabled', resetInMs: null }
+      return { hasAccount: false, suppressed: false, reason: 'disabled', resetInMs: null, resetAtMs: null }
     }
 
     const authValidAccounts = enabledAccounts.filter((a) => !a.authRequired)
     if (authValidAccounts.length === 0) {
-      return { hasAccount: false, suppressed: false, reason: 'auth_required', resetInMs: null }
+      return { hasAccount: false, suppressed: false, reason: 'auth_required', resetInMs: null, resetAtMs: null }
     }
 
     const candidate = this.selectAccount(family, wireModel)
     if (candidate) {
-      return { hasAccount: true, suppressed: false, resetInMs: null }
+      return { hasAccount: true, suppressed: false, resetInMs: null, resetAtMs: null }
     }
 
     if (wireModel?.trim()) {
@@ -1431,13 +1516,14 @@ export class AccountPoolManager {
         (a) => modelEntitlementOf(a, family, wireModel).state === 'denied',
       )
       if (allKnownUnsupported) {
-        return { hasAccount: true, suppressed: true, reason: 'model_not_available', resetInMs: null }
+        return { hasAccount: true, suppressed: true, reason: 'model_not_available', resetInMs: null, resetAtMs: null }
       }
     }
 
     const modelKey = wireModel?.trim()
     const now = Date.now()
-    const resetInMs = this.getEarliestResetCountdown(family, modelKey)
+    const resetAtMs = this.getEarliestResetAt(family, modelKey)
+    const resetInMs = resetAtMs === null ? null : Math.max(0, resetAtMs - now)
     const hasRateLimitCooldown = authValidAccounts.some(
       (a) =>
         (a.cooldowns[family] && a.cooldowns[family]!.cooldownUntil > now) ||
@@ -1450,6 +1536,7 @@ export class AccountPoolManager {
       suppressed: true,
       reason,
       resetInMs,
+      resetAtMs,
     }
   }
 
@@ -1496,6 +1583,33 @@ export class AccountPoolManager {
         account: selected,
         modelToUse: wireModel,
         isFallback: false,
+      }
+    }
+
+    // 2.5. Effort ladder fallback (Gemini 4 effort variants only): no account serves the requested
+    //      variant, but the family may still have a lower rung some account can carry. Walk the same
+    //      ladder downward (xhigh -> high -> medium -> low, built from the effort-stripped base) and
+    //      serve the first rung any healthy, entitled account can carry - this is strictly BEFORE the
+    //      sonar fallback, which is a different model. No rung is constructed below `low`, and
+    //      non-Gemini-4 models never enter the ladder.
+    const ladderVariants = effortFallbackVariants(wireModel)
+    if (ladderVariants !== null) {
+      for (const variant of ladderVariants) {
+        if (preferred && this.isAccountHealthy(preferred, family, variant)) {
+          return {
+            account: preferred,
+            modelToUse: variant,
+            isFallback: true,
+          }
+        }
+        const variantAccount = this.selectAccount(family, variant)
+        if (variantAccount) {
+          return {
+            account: variantAccount,
+            modelToUse: variant,
+            isFallback: true,
+          }
+        }
       }
     }
 

@@ -222,3 +222,31 @@ export function formatDuration(ms: number): string {
   if (mins > 0) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
   return `${secs}s`
 }
+
+/**
+ * Live-rendered "Resets in ..." / "可重试" sentence for an exhausted family.
+ *
+ * The absolute deadline (`cooldownUntil`) is compared to `now` at render time, so a message
+ * rendered minutes later can never claim more time than actually remains, and a cooldown that
+ * has already expired renders as retryable instead of a stale countdown.
+ *
+ * - deadline in the future  → `" Resets in <duration>."`
+ * - deadline reached/passed  → `" 可重试。"`
+ * - no deadline info         → `""` (caller omits the sentence entirely)
+ *
+ * `resetInMs` is a legacy relative snapshot (remaining ms at classify time) used only when the
+ * caller did not provide the absolute deadline; new callers should always pass `resetAtMs`.
+ */
+export function formatResetSentence(
+  status: { resetInMs?: number | null; resetAtMs?: number | null },
+  now: number = Date.now(),
+): string {
+  if (typeof status.resetAtMs === 'number' && Number.isFinite(status.resetAtMs)) {
+    const remaining = status.resetAtMs - now
+    return remaining <= 0 ? ' 可重试。' : ` Resets in ${formatDuration(remaining)}.`
+  }
+  if (typeof status.resetInMs === 'number' && Number.isFinite(status.resetInMs)) {
+    return status.resetInMs <= 0 ? ' 可重试。' : ` Resets in ${formatDuration(status.resetInMs)}.`
+  }
+  return ''
+}

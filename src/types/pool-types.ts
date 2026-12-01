@@ -54,8 +54,19 @@ export interface FamilyCooldownState {
    * entries in {@link ManagedAccount.modelCooldowns}; absent on family-level cooldowns.
    */
   strike?: number
-  /** Wall-clock ms when this entry was last written. Absent on entries written before this field existed. */
+  /**
+   * Wall-clock ms when this entry was last written. Absent on entries written before this field existed.
+   */
   updatedAt?: number
+  /**
+   * Absolute wall-clock ms when THIS escalation window started (the first failure that opened it).
+   * Written by `recordFailure`; the local `cooldownUntil` is anchored here, never re-derived from
+   * the last failure time, so repeated failures inside one window converge to
+   * `escalationAnchor + maxCooldownMs` instead of sliding forward forever.
+   * Absent on entries written before this field existed (legacy `pool.json`): derivation order is
+   * `updatedAt`, then `cooldownUntil - min(defaultCooldownMs * consecutiveFailures, maxCooldownMs)`.
+   */
+  escalationAnchor?: number
 }
 
 export interface ManagedAccount {
@@ -112,6 +123,13 @@ export interface FamilyStatus {
   suppressed: boolean
   reason?: 'quota_exhausted' | 'rate_limited' | 'auth_required' | 'disabled' | 'no_accounts' | string
   resetInMs: number | null
+  /**
+   * Absolute wall-clock ms when the pool is expected to reset (earliest active cooldown/reset
+   * deadline across candidate accounts). Kept next to the relative `resetInMs` snapshot so a
+   * render path can recompute the remaining time against `Date.now()` at paint time instead of
+   * re-showing a stale snapshot. `null` when no live deadline exists.
+   */
+  resetAtMs?: number | null
 }
 
 /**
