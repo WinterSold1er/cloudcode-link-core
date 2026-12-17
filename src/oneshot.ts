@@ -18,6 +18,7 @@ import {
   type AntigravityGenerateRequest,
 } from './client.ts'
 import { mapSseStreamToChunks } from './sse-mapper.ts'
+import { describeAccountBlock, parseUpstreamError } from './upstream-errors.ts'
 
 const INLINE_MAX_BYTES = 256 * 1024
 
@@ -156,8 +157,15 @@ function parseRateLimit429(headers: Headers, errText: string, fallbackModelId: s
   return { retryAfterMs, modelId, quotaExhausted, resetTime }
 }
 
+/**
+ * A 403 whose text is a CREDENTIAL verdict (token revoked, bad key, disabled account): only those
+ * belong on the `markAuthRequired` path. VALIDATION_REQUIRED / TOS_VIOLATION used to sit in this
+ * regex and were the wrong verdict — the credential is fine, the account is walled by Google
+ * until browser verification (or an appeal), and re-authenticating cannot lift it. They are
+ * parsed by `parseUpstreamError` and routed to `markAccountBlocked` instead.
+ */
 function isAuthLevel403(errText: string): boolean {
-  return /invalid_grant|UNAUTHENTICATED|API_KEY_INVALID|CREDENTIALS_INVALID|ACCOUNT_DISABLED|TOS_VIOLATION|VALIDATION_REQUIRED/i.test(
+  return /invalid_grant|UNAUTHENTICATED|API_KEY_INVALID|CREDENTIALS_INVALID|ACCOUNT_DISABLED/i.test(
     errText,
   )
 }
@@ -350,6 +358,10 @@ export async function runAgyOnce(
     if (!streamResult.response.ok) {
       const status = streamResult.response.status
       const errText = await streamResult.response.text().catch(() => '')
+      // 403 splits three ways: account-level block (verification wall / ToS), credential verdict,
+      // or model-level refusal. Parsed once here; the verdict drives both the pool mutation and
+      // the error sentence the user reads.
+      const parsed403 = status === 403 ? parseUpstreamError(errText) : undefined
       if (deps.pool && account) {
         if (status === 429) {
           const info = parseRateLimit429(streamResult.response.headers, errText, wireModel)
@@ -362,11 +374,30 @@ export async function runAgyOnce(
         } else if (status === 401) {
           deps.pool.markAuthRequired(account.id, `Auth failed (401): ${errText}`)
         } else if (status === 403) {
-          if (isAuthLevel403(errText)) {
+          if (parsed403?.accountBlock) {
+            // Never markAuthRequired (re-auth cannot lift the wall) and never a model quarantine
+            // (the wall covers every model): record it as an account-level block.
+            deps.pool.markAccountBlocked(account.id, {
+              kind: parsed403.accountBlock.kind,
+              ...(parsed403.accountBlock.message ? { message: parsed403.accountBlock.message } : {}),
+              ...(parsed403.accountBlock.url ? { url: parsed403.accountBlock.url } : {}),
+            })
+          } else if (isAuthLevel403(errText)) {
             deps.pool.markAuthRequired(account.id, `Auth failed (403): ${errText}`)
           } else {
             deps.pool.recordModelUnsupported(account.id, family, wireModel, `HTTP 403: ${errText}`)
           }
+        }
+      }
+      if (parsed403?.accountBlock) {
+        // Keep the real upstream text, but lead with the actionable sentence instead of a bare
+        // "API error" that reads like a credential problem.
+        return {
+          ok: false,
+          text: '',
+          conversationId: null,
+          error: `${describeAccountBlock(parsed403.accountBlock)} Upstream error HTTP 403: ${errText}`,
+          durationMs: Date.now() - startTime,
         }
       }
       return {

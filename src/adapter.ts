@@ -35,6 +35,7 @@ import type { SessionStore } from './sessions.ts'
 import { convertTools } from './schema-converter.ts'
 import { convertRequest, type ImageReader } from './message-converter.ts'
 import { mapSseStreamToChunks } from './sse-mapper.ts'
+import { describeAccountBlock, parseUpstreamError } from './upstream-errors.ts'
 
 export interface AgyAdapterDeps {
   getConfig: () => CoreConfig
@@ -547,9 +548,50 @@ export class AgyAdapter {
                 this.deps.log?.(`Rate limited (429) on ${accountId}, switching accounts...`)
                 continue
               }
-            } else if (res.status === 401 || res.status === 403) {
+            } else if (res.status === 401) {
+              // 401 IS a credential verdict: this account really does need `/ccl auth` again.
               if (this.deps.pool && account) {
-                this.deps.pool.markAuthRequired(account.id, `Auth failed (${res.status}): ${errText}`)
+                this.deps.pool.markAuthRequired(account.id, `Auth failed (401): ${errText}`)
+              }
+              if (!hasEmitted && attempt < maxAttempts) {
+                continue
+              }
+            } else if (res.status === 403) {
+              // 403 splits three ways, same as the host adapter: account-level block (verification
+              // wall / ToS — mark the ACCOUNT, keep failing over), credential verdict (re-auth),
+              // or model-level refusal (quarantine the model, keep the account schedulable).
+              const parsed403 = parseUpstreamError(errText)
+              const blocked = parsed403.accountBlock
+              if (this.deps.pool && account) {
+                if (blocked) {
+                  this.deps.pool.markAccountBlocked(account.id, {
+                    kind: blocked.kind,
+                    ...(blocked.message ? { message: blocked.message } : {}),
+                    ...(blocked.url ? { url: blocked.url } : {}),
+                  })
+                } else if (/invalid_grant|UNAUTHENTICATED|API_KEY_INVALID|CREDENTIALS_INVALID|ACCOUNT_DISABLED/i.test(errText)) {
+                  this.deps.pool.markAuthRequired(account.id, `Auth failed (403): ${errText}`)
+                } else {
+                  this.deps.pool.recordModelUnsupported(
+                    account.id,
+                    family,
+                    wireModel,
+                    `HTTP 403: ${errText || 'forbidden'}`,
+                  )
+                }
+              }
+              if (blocked) {
+                yield {
+                  type: 'finish',
+                  reason: {
+                    kind: 'error',
+                    failure: {
+                      message: `${describeAccountBlock(blocked)} Upstream error HTTP 403: ${errText}`,
+                      code: blocked.kind === 'validation_required' ? 'ACCOUNT_VALIDATION_REQUIRED' : 'ACCOUNT_TOS_VIOLATION',
+                    },
+                  },
+                }
+                return
               }
               if (!hasEmitted && attempt < maxAttempts) {
                 continue

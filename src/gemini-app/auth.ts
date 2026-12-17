@@ -5,14 +5,29 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import type { GeminiAppConfig } from './types.ts'
 
-export const GEMINI_APP_DIR = join(homedir(), '.dsh', 'gemini-app')
-export const GEMINI_APP_TOKEN_FILE = join(GEMINI_APP_DIR, 'token')
+/**
+ * Resolve the gemini-app state directory at CALL time (not module load), so tests and
+ * embedders that redirect the DSH home via `DSH_HOME` / `DSH_STATE_DIR` get an isolated
+ * directory instead of the operator's real `~/.dsh/gemini-app`. Precedence mirrors
+ * pool.ts resolveDefaultPoolPath: `DSH_HOME` -> `DSH_STATE_DIR` -> `~/.dsh` (historical
+ * default). Module-load constants would freeze the real home at import time and make
+ * sandboxed tests touch (or delete) the operator's live token file.
+ */
+export function geminiAppDir(): string {
+  const home = process.env.DSH_HOME ?? process.env.DSH_STATE_DIR ?? join(homedir(), '.dsh')
+  return join(home, 'gemini-app')
+}
+
+/** Token file path, resolved at call time via {@link geminiAppDir}. */
+export function geminiAppTokenFile(): string {
+  return join(geminiAppDir(), 'token')
+}
 
 /**
  * Resolves the OAuth2 bearer token for Gemini App in priority order:
  * 1. Explicitly supplied in config.token
  * 2. Environment variables: DSH_GEMINI_APP_TOKEN or GEMINI_APP_TOKEN
- * 3. Stored token file: ~/.dsh/gemini-app/token
+ * 3. Stored token file: <dshHome>/gemini-app/token (see {@link geminiAppTokenFile})
  */
 export async function resolveGeminiAppToken(config?: GeminiAppConfig): Promise<string | null> {
   if (config?.token && config.token.trim()) {
@@ -24,9 +39,10 @@ export async function resolveGeminiAppToken(config?: GeminiAppConfig): Promise<s
     return envToken
   }
 
-  if (existsSync(GEMINI_APP_TOKEN_FILE)) {
+  const tokenFile = geminiAppTokenFile()
+  if (existsSync(tokenFile)) {
     try {
-      const content = readFileSync(GEMINI_APP_TOKEN_FILE, 'utf-8').trim()
+      const content = readFileSync(tokenFile, 'utf-8').trim()
       if (content) return content
     } catch (err) {
       // File unreadable or permission issue
@@ -38,11 +54,11 @@ export async function resolveGeminiAppToken(config?: GeminiAppConfig): Promise<s
 }
 
 /**
- * Persists an OAuth2 token to ~/.dsh/gemini-app/token.
+ * Persists an OAuth2 token to <dshHome>/gemini-app/token (see {@link geminiAppTokenFile}).
  */
 export function saveGeminiAppToken(token: string): void {
-  mkdirSync(GEMINI_APP_DIR, { recursive: true })
-  writeFileSync(GEMINI_APP_TOKEN_FILE, token.trim(), { encoding: 'utf-8', mode: 0o600 })
+  mkdirSync(geminiAppDir(), { recursive: true })
+  writeFileSync(geminiAppTokenFile(), token.trim(), { encoding: 'utf-8', mode: 0o600 })
 }
 
 /**

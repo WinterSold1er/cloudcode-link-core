@@ -3,6 +3,14 @@ import { agyFetch } from './net.ts'
 import { lookupModelEnum, isDailyEndpointModel } from './models.ts'
 import { buildAgyCliUserAgent } from './quota.ts'
 import { fnv1a64Signed } from './sessions.ts'
+import {
+  aicodeEndpointUrl,
+  buildAicodeRequestBody,
+  detectAicodeWall,
+  extractAicodeResolvedTier,
+  resolveAicodeExperience,
+  type AicodeWallReason,
+} from './aicode.ts'
 
 export const DEFAULT_ENDPOINT = 'https://cloudcode-pa.googleapis.com'
 export const ENDPOINT_FALLBACKS: readonly string[] = [
@@ -611,19 +619,22 @@ function liveProject(cache: Map<string, ProjectCacheEntry>, key: string): Projec
   return entry
 }
 
-/** One loadCodeAssist round over the endpoint list; returns undefined if none produced a body. */
+/** One loadCodeAssist round over the endpoint list; returns undefined if none produced a body.
+ *  `fetchImpl` is injectable so callers inside a request path (e.g. the AICode fallback in
+ *  streamGenerateContent) resolve tiers through the same fetch their caller mocks/tests with. */
 async function requestLoadCodeAssist(
   token: string,
   proxyUrl: string | undefined,
   endpoints: string[],
   options: LoadCodeAssistOptions,
+  fetchImpl: typeof agyFetch = agyFetch,
 ): Promise<LoadCodeAssistInfo | undefined> {
   const body = JSON.stringify(loadCodeAssistBody(options))
   let lastStatus: number | undefined
   let lastError: Error | undefined
   for (const endpoint of endpoints) {
     try {
-      const res = await agyFetch(`${endpoint}/v1internal:loadCodeAssist`, {
+      const res = await fetchImpl(`${endpoint}/v1internal:loadCodeAssist`, {
         method: 'POST',
         headers: antigravityHeaders(token),
         body,
@@ -693,16 +704,17 @@ export async function loadCodeAssistTiers(
   proxyUrl?: string,
   customEndpoints?: string[],
   mode: AgyLoadMode = AGY_LOAD_MODE.eligibilityCheck,
+  fetchImpl: typeof agyFetch = agyFetch,
 ): Promise<LoadCodeAssistInfo | undefined> {
   const endpoints = customEndpoints && customEndpoints.length ? customEndpoints : endpointCandidates()
-  const info = await requestLoadCodeAssist(token, proxyUrl, endpoints, { mode })
+  const info = await requestLoadCodeAssist(token, proxyUrl, endpoints, { mode }, fetchImpl)
   if (info) return info
   if (mode === AGY_LOAD_MODE.unspecified) return undefined
   console.warn(
     `${LOG_PREFIX} loadCodeAssist(${mode}) failed; retrying with ${AGY_LOAD_MODE.unspecified} ` +
       'so tier selection still has data to work from',
   )
-  return requestLoadCodeAssist(token, proxyUrl, endpoints, { mode: AGY_LOAD_MODE.unspecified })
+  return requestLoadCodeAssist(token, proxyUrl, endpoints, { mode: AGY_LOAD_MODE.unspecified }, fetchImpl)
 }
 
 export interface OnboardResponse {
@@ -1113,6 +1125,149 @@ function isDailyClassEndpoint(endpoint: string): boolean {
   }
 }
 
+/* ──────────────────────────────────────────────────────────────────────────────
+ * AICode channel fallback (ops/diag/goal-aicode/report.md).
+ *
+ * Under the account-level CCPA wall (ErrorInfo.reason VALIDATION_REQUIRED / TOS_VIOLATION,
+ * or a plain quota 429) the AICode backend keeps serving the same access token through
+ * `POST {aicode}/v1alpha:streamGenerateContent?alt=sse`. The pure translation lives in
+ * aicode.ts; this section owns the request-path policy:
+ *  - the channel is tried at most ONCE per streamGenerateContent call (an endpoint loop
+ *    must not fan one logic request into repeated AICode POSTs);
+ *  - the CCPA response body is only ever peeked through res.clone(), so when the fallback
+ *    is skipped or fails the ORIGINAL response is returned with its body fully readable —
+ *    the caller's 403/429 verdict logic (oneshot.ts / adapter.ts) is untouched;
+ *  - entitlement.userTier is mandatory on the AICode wire, so a request without a
+ *    resolvable tier never leaves the CCPA verdict; a wrong tier self-heals exactly once
+ *    via ErrorInfo.metadata.resolved_tier (reason USER_TIER_NOT_ENTITLED).
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+const AICODE_TIER_CACHE_TTL_MS = 30 * 60 * 1000
+
+/**
+ * Resolved AICode userTier per access token (positive results only, same LRU-free pattern as
+ * the project caches). A token rotation simply misses the cache and re-resolves; nothing here
+ * is security-relevant, so a stale entry expiring is the whole invalidation story.
+ */
+const aicodeTierCache = new Map<string, { tier: string; expiresAt: number }>()
+
+export function clearAicodeTierCache(): void {
+  aicodeTierCache.clear()
+}
+
+/**
+ * The tier id to claim in `entitlement.userTier`: the tier the backend says this account
+ * pays for (`paidTierId` / `paidTier.id`), else the first non-free allowed tier. Returns
+ * undefined when loadCodeAssist produced nothing usable — the caller then keeps the CCPA
+ * verdict instead of firing a request the AICode host would reject with 400/403 anyway.
+ */
+function pickAicodeUserTier(info: LoadCodeAssistInfo | undefined): string | undefined {
+  if (!info) return undefined
+  const paid = info.paidTierId?.trim() || info.paidTier?.id?.trim()
+  if (paid) return paid
+  for (const tier of info.allowedTiers) {
+    const id = tier.id?.trim()
+    if (id && !isFreeTierId(id)) return id
+  }
+  return undefined
+}
+
+/** Cache-or-loadCodeAssist resolution of the AICode userTier for one access token. */
+export async function resolveAicodeUserTier(
+  token: string,
+  proxyUrl?: string,
+  customEndpoints?: string[],
+  fetchImpl: typeof agyFetch = agyFetch,
+): Promise<string | undefined> {
+  const cached = aicodeTierCache.get(token)
+  if (cached) {
+    if (cached.expiresAt > Date.now()) return cached.tier
+    aicodeTierCache.delete(token)
+  }
+  const info = await loadCodeAssistTiers(token, proxyUrl, customEndpoints, AGY_LOAD_MODE.eligibilityCheck, fetchImpl)
+  const tier = pickAicodeUserTier(info)
+  if (tier) {
+    aicodeTierCache.set(token, { tier, expiresAt: Date.now() + AICODE_TIER_CACHE_TTL_MS })
+  }
+  return tier
+}
+
+/**
+ * Peek the account-wall verdict out of a CCPA error response WITHOUT consuming its body:
+ * the clone is read and parsed, the original response stays untouched for the caller.
+ */
+async function peekAicodeWall(res: Response): Promise<AicodeWallReason | undefined> {
+  try {
+    const text = await res.clone().text()
+    return detectAicodeWall(text)
+  } catch {
+    // An unreadable body must never change the returned response; skip the fallback.
+    return undefined
+  }
+}
+
+/**
+ * One AICode-channel attempt for a walled CCPA generation. Returns the streamed response
+ * (endpoint = the AICode host) on 200, otherwise undefined so the caller falls back to the
+ * original CCPA response. Bounded to two POSTs: the initial attempt plus one retry after a
+ * USER_TIER_NOT_ENTITLED self-heal. Network errors here are swallowed into `undefined`
+ * (an aborted signal is the exception — it propagates like any other abort).
+ */
+async function tryAicodeGeneration(
+  token: string,
+  request: AntigravityGenerateRequest,
+  signal: AbortSignal | undefined,
+  proxyUrl: string | undefined,
+  customEndpoints: string[] | undefined,
+  fetchImpl: typeof agyFetch,
+): Promise<{ response: Response; endpoint: string } | undefined> {
+  const experience = resolveAicodeExperience(request.model)
+  // claude-* / gpt-* have no AICode route: keep them on the CCPA verdict.
+  if (!experience) return undefined
+  let userTier = await resolveAicodeUserTier(token, proxyUrl, customEndpoints, fetchImpl)
+  if (!userTier) {
+    // entitlement.userTier is mandatory (400/403 without it); a tierless attempt can only
+    // fail, so the original CCPA verdict stands.
+    return undefined
+  }
+  const endpoint = aicodeEndpointUrl()
+  const url = `${endpoint}/v1alpha:streamGenerateContent?alt=sse`
+  const headers = antigravityHeaders(token)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) throw new Error('Request was aborted')
+    const body = JSON.stringify(buildAicodeRequestBody(request, experience, userTier))
+    let res: Response
+    try {
+      res = await fetchImpl(url, { method: 'POST', headers, body, signal, timeoutMs: null }, proxyUrl)
+    } catch (err) {
+      if (signal?.aborted) throw err
+      // A network failure on the AICode channel must not mask the original CCPA verdict.
+      return undefined
+    }
+    if (res.ok) return { response: res, endpoint }
+    // Failure bodies are ours to consume — reading them keeps the connection clean and
+    // feeds the tier self-heal.
+    const text = await res.text().catch(() => '')
+    if (res.status === 403 && attempt === 0) {
+      const resolvedTier = extractAicodeResolvedTier(text)
+      if (resolvedTier && resolvedTier !== userTier) {
+        console.warn(
+          `${LOG_PREFIX} AICode rejected userTier=${userTier} (HTTP 403); resolved_tier=${resolvedTier}; retrying once`,
+        )
+        userTier = resolvedTier
+        aicodeTierCache.set(token, { tier: resolvedTier, expiresAt: Date.now() + AICODE_TIER_CACHE_TTL_MS })
+        continue
+      }
+    }
+    console.warn(
+      `${LOG_PREFIX} AICode attempt returned HTTP ${res.status} for experience=${experience}; ` +
+        'keeping the original CCPA verdict',
+    )
+    return undefined
+  }
+  return undefined
+}
+
 /**
  * Execute streamGenerateContent against Google CloudCode PA endpoint with fallback.
  */
@@ -1132,6 +1287,10 @@ export async function streamGenerateContent(
   let lastResult: { response: Response; endpoint: string } | undefined
   let rateLimitResult: { response: Response; endpoint: string } | undefined
   let lastError: Error | undefined
+  // The AICode channel is tried at most once per call: the wall (or the quota verdict) is
+  // account-level, so re-trying it behind every remaining endpoint candidate would only
+  // amplify upstream load.
+  let aicodeAttempted = false
 
   for (let i = 0; i < endpoints.length; i++) {
     if (signal?.aborted) throw new Error('Request was aborted')
@@ -1155,6 +1314,23 @@ export async function streamGenerateContent(
       }
 
       lastResult = { response: res, endpoint }
+      // Wall / quota verdict: the AICode channel is served independently of CCPA. 403 and 429
+      // bodies are peeked for the account-wall token; the fallback fires ONLY when the body
+      // actually carries that token (at most one attempt per streamGenerateContent call).
+      // An ordinary 403, a plain RESOURCE_EXHAUSTED 429 without the wall token, and every
+      // other status keep their exact existing behavior — and a failed fallback returns this
+      // very response, body intact.
+      if ((res.status === 403 || res.status === 429) && !aicodeAttempted) {
+        const wall = await peekAicodeWall(res)
+        if (wall) {
+          aicodeAttempted = true
+          console.warn(
+            `${LOG_PREFIX} CCPA ${res.status} ${wall} on ${endpoint}; trying the AICode channel once for model ${request.model}`,
+          )
+          const fallback = await tryAicodeGeneration(token, request, signal, proxyUrl, customEndpoints, fetchImpl)
+          if (fallback) return fallback
+        }
+      }
       if (res.status === 401 || res.status === 403 || res.status === 400) {
         return lastResult
       }

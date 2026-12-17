@@ -6,6 +6,8 @@ import { homedir } from 'node:os'
 import {
   defaultPoolData,
   modelFamilyOf,
+  type AccountIssue,
+  type AccountIssueSummary,
   type AccountPoolData,
   type FamilyCooldownState,
   type FamilyQuotaInfo,
@@ -414,6 +416,30 @@ export function hasModelCapability(account: ManagedAccount, wireModel: string): 
   return activeModelCooldownOf(account, trimmed) === null
 }
 
+/**
+ * Can this model-quota entry still constrain the account RIGHT NOW?
+ *
+ * `modelQuotas` entries are write-only history otherwise: a `remainingFraction: 0` recorded on
+ * 2026-12-01 with a `resetTime` that passed on 2026-12-04 kept poisoning the ordering and the
+ * health gate long after the window reset (ops/diag/goal-live/report.md §6.5: acc1's stale
+ * hydrogen entries were still read as "exhausted" days later). An entry is live only when its
+ * reset deadline is in the future, or — when no deadline was ever recorded — when it still
+ * reports quota above zero. Everything else (expired window, zero quota without a deadline,
+ * unparsable deadline) is ignored by `isAccountHealthy` / `selectAccount` and pruned from
+ * persisted state, so a fresh quota poll is the only thing that can re-arm it.
+ */
+export function isModelQuotaEntryLive(entry: FamilyQuotaInfo | undefined, now: number = Date.now()): boolean {
+  if (!entry) return false
+  const rf = entry.remainingFraction
+  if (typeof rf !== 'number' || !Number.isFinite(rf)) return false
+  if (entry.resetTime) {
+    const resetMs = Date.parse(entry.resetTime)
+    if (Number.isNaN(resetMs)) return false
+    return resetMs > now
+  }
+  return rf > 0
+}
+
 export class AccountPoolManager {
   private data: AccountPoolData
   private isBrandNew = false
@@ -466,9 +492,21 @@ export class AccountPoolManager {
     } catch {}
     this.data = this.load()
     // Drop model cooldowns whose deadline has already passed before anything reads them, so a pool
-    // that has been restarted many times does not carry every 403 verdict it ever recorded. The
-    // slimmed record reaches `pool.json` on the next persist.
-    for (const acc of this.data.accounts) this.pruneModelCooldowns(acc, Date.now())
+    // that has been restarted many times does not carry every 403 verdict it ever recorded.
+    // Stale modelQuotas entries (e.g. rf=0 with a reset window that already passed) are pruned
+    // alongside: they used to survive in pool.json forever and keep poisoning health checks and
+    // ordering across restarts. A prune here is persisted immediately, not on the next write.
+    let prunedState = false
+    for (const acc of this.data.accounts) {
+      // Evaluate both pruners independently: `||` would short-circuit and skip
+      // pruneModelQuotas whenever the cooldown prune already fired, leaving stale
+      // modelQuotas entries behind for accounts that had both.
+      const now = Date.now()
+      const cooldownPruned = this.pruneModelCooldowns(acc, now)
+      const quotaPruned = this.pruneModelQuotas(acc, now)
+      prunedState = cooldownPruned || quotaPruned || prunedState
+    }
+    if (prunedState) this.persist()
     this.bootstrapDefaultAccount()
     this.normalizeLegacyPrimary()
     this.normalizeAccountAliases()
@@ -908,6 +946,9 @@ export class AccountPoolManager {
     acc.quotas = {}
     delete acc.authRequired
     delete acc.authError
+    // The slot now belongs to a different Google identity; the old identity's verification wall
+    // says nothing about the new one.
+    delete acc.accountIssue
     this.normalizeAccountAliases()
     this.persist()
   }
@@ -918,6 +959,65 @@ export class AccountPoolManager {
     delete acc.authRequired
     delete acc.authError
     this.persist()
+  }
+
+  /**
+   * Record an ACCOUNT-LEVEL upstream block (CSPA verification wall / ToS violation). This is
+   * deliberately NOT `markAuthRequired`: the credential is valid and re-authenticating cannot
+   * lift the wall — the user has to verify / appeal in a browser at the carried URL.
+   *
+   * The record is OBSERVABILITY ONLY: it does not gate {@link isAccountHealthy} or scheduling,
+   * because the AICode generation channel still serves these accounts at 200 while the primary
+   * CSPA endpoint answers the wall (ops/diag/goal-binary/report.md). It is cleared by real
+   * recovery evidence: `recordSuccess` and a 200 from `retrieveUserQuotaSummary`.
+   *
+   * Re-observing the same block only refreshes `detectedAt`; it never stacks or escalates.
+   */
+  markAccountBlocked(id: string, issue: { kind: AccountIssue['kind']; message?: string; url?: string }): void {
+    const acc = this.getAccount(id)
+    if (!acc) return
+    acc.accountIssue = {
+      kind: issue.kind,
+      ...(issue.message ? { message: issue.message } : {}),
+      ...(issue.url ? { url: issue.url } : {}),
+      detectedAt: Date.now(),
+    }
+    this.persist()
+  }
+
+  /** Convenience wrapper: the VALIDATION_REQUIRED verification wall. */
+  markValidationRequired(id: string, opts?: { message?: string; url?: string }): void {
+    this.markAccountBlocked(id, { kind: 'validation_required', ...opts })
+  }
+
+  /**
+   * Clear an account-level block. Only real recovery evidence may call this (a successful
+   * generation, or a 200 from `retrieveUserQuotaSummary`); a merely valid token is NOT evidence
+   * the wall lifted, so `clearAuthRequired` intentionally does not touch `accountIssue`.
+   */
+  clearAccountBlocked(id: string): void {
+    const acc = this.getAccount(id)
+    if (!acc || !acc.accountIssue) return
+    delete acc.accountIssue
+    this.persist()
+  }
+
+  /** Flat list of every account-level block, shaped for the `/status` and `/pool` surfaces. */
+  getAccountIssues(): AccountIssueSummary[] {
+    const out: AccountIssueSummary[] = []
+    for (const acc of this.data.accounts) {
+      const issue = acc.accountIssue
+      if (!issue) continue
+      out.push({
+        accountId: acc.id,
+        ...(acc.email ? { email: acc.email } : {}),
+        kind: issue.kind,
+        ...(issue.message ? { message: issue.message } : {}),
+        ...(issue.url ? { url: issue.url } : {}),
+        ...(typeof issue.detectedAt === 'number' ? { detectedAt: issue.detectedAt } : {}),
+      })
+    }
+    return out
   }
 
   setPrimaryAccount(id: string): boolean {
@@ -1007,6 +1107,10 @@ export class AccountPoolManager {
         acc.alias = email
       }
     }
+    // A quota write is the moment stale model-quota snapshots get retired: entries whose reset
+    // window already passed can no longer constrain the account and would otherwise sit in
+    // pool.json forever, poisoning ordering (ops/diag/goal-live/report.md §6.5).
+    this.pruneModelQuotas(acc, Date.now())
     this.normalizeAccountAliases()
     this.persist()
   }
@@ -1200,6 +1304,25 @@ export class AccountPoolManager {
   }
 
   /**
+   * Drop model-quota entries that can no longer constrain the account — see
+   * {@link isModelQuotaEntryLive}. Entries that are still live (future reset window, or quota
+   * above zero) are never touched. Returns true when at least one entry was removed.
+   */
+  private pruneModelQuotas(acc: ManagedAccount, now: number): boolean {
+    const map = acc.modelQuotas
+    if (!map) return false
+    let pruned = false
+    for (const [key, entry] of Object.entries(map)) {
+      if (!isModelQuotaEntryLive(entry, now)) {
+        delete map[key]
+        pruned = true
+      }
+    }
+    if (pruned && Object.keys(map).length === 0) delete acc.modelQuotas
+    return pruned
+  }
+
+  /**
    * Current model quarantine for an account, or null when none applies (expired entries cleared).
    * A persisted `modelCooldowns[modelBase]` written by an earlier process — or an earlier failover
    * round — is hydrated into the hot map, so a restart does not re-admit an account Google just
@@ -1263,6 +1386,9 @@ export class AccountPoolManager {
       delete acc.authRequired
       delete acc.authError
     }
+    // A request this account actually served is proof the account-level block lifted: upstream
+    // only answers 200 once verification (or the appeal) has gone through.
+    delete acc.accountIssue
     if (acc.cooldowns[family]) {
       delete acc.cooldowns[family]
     }
@@ -1275,7 +1401,9 @@ export class AccountPoolManager {
         if (acc.modelCooldowns?.[key]) delete acc.modelCooldowns[key]
       }
     }
-    this.pruneModelCooldowns(acc, Date.now())
+    const now = Date.now()
+    this.pruneModelCooldowns(acc, now)
+    this.pruneModelQuotas(acc, now)
     this.persist()
   }
 
@@ -1330,6 +1458,12 @@ export class AccountPoolManager {
     const wireModel =
       typeof thresholdOrWireModel === 'string' ? thresholdOrWireModel : maybeWireModel
     if (!account.enabled || account.authRequired) return false
+    // NOTE: `accountIssue` (CSPA verification wall / ToS violation) is deliberately NOT a
+    // scheduling gate. The CSPA 403 blocks the primary generation endpoint, but the AICode
+    // generation channel (aicode.googleapis.com) still serves these accounts at 200
+    // (ops/diag/goal-binary/report.md), so an account with a valid token stays schedulable; the
+    // issue is observability only (getAccountHealth / getAccountIssues) and is cleared by
+    // recordSuccess or a 200 quota summary.
     const now = Date.now()
     const cd = account.cooldowns[family]
     if (cd && cd.cooldownUntil > now) return false
@@ -1357,14 +1491,15 @@ export class AccountPoolManager {
       // persisted 403 quarantine (effort-stripped base). Expired entries are pruned while reading.
       if (activeModelCooldownOf(account, wireModel, now)) return false
       // Model-level quota exhaustion recorded via recordFailure(..., { modelId, quotaExhausted: true }).
+      // Only entries whose reset window is still open constrain the account: an rf=0 snapshot with
+      // a resetTime that already passed must not block forever (see isModelQuotaEntryLive).
       const modelQuota = account.modelQuotas?.[modelKey]
-      if (modelQuota && typeof modelQuota.remainingFraction === 'number' && modelQuota.remainingFraction <= threshold) {
-        if (modelQuota.resetTime) {
-          const resetMs = Date.parse(modelQuota.resetTime)
-          if (!Number.isNaN(resetMs) && resetMs > now) return false
-        } else if (modelQuota.remainingFraction <= 0) {
-          return false
-        }
+      if (
+        isModelQuotaEntryLive(modelQuota, now) &&
+        typeof modelQuota?.remainingFraction === 'number' &&
+        modelQuota.remainingFraction <= threshold
+      ) {
+        return false
       }
     }
     return true
@@ -1395,12 +1530,18 @@ export class AccountPoolManager {
     // advantage overrides it only when it is big enough to matter (>= 20 percentage points), so a
     // nearly-exhausted account is still skipped.
     if (this.data.mode === 'round-robin' && candidates.length > 1) {
+      const now = Date.now()
       const modelKey = wireModel?.trim()
       const remainingOf = (acc: ManagedAccount): number => {
+        // Stale model-level entries (reset window already passed) must not drag an account down
+        // the queue: isModelQuotaEntryLive ignores them here exactly like isAccountHealthy does,
+        // and the family-level snapshot is the fallback.
+        const modelQuota =
+          modelKey && isModelQuotaEntryLive(acc.modelQuotas?.[modelKey], now)
+            ? acc.modelQuotas?.[modelKey]
+            : undefined
         const frac =
-          (modelKey ? acc.modelQuotas?.[modelKey]?.remainingFraction : undefined) ??
-          acc.quotas[family]?.remainingFraction ??
-          1.0
+          modelQuota?.remainingFraction ?? acc.quotas[family]?.remainingFraction ?? 1.0
         return typeof frac === 'number' && Number.isFinite(frac) ? frac : 1.0
       }
       const lastTouchedOf = (acc: ManagedAccount): number => {
@@ -1558,6 +1699,11 @@ export class AccountPoolManager {
     if (candidate) {
       return { hasAccount: true, suppressed: false, resetInMs: null, resetAtMs: null }
     }
+
+    // NOTE: account-level issues (CSPA verification wall / ToS violation) do NOT suppress the
+    // family here: those accounts remain schedulable through the AICode generation channel
+    // (ops/diag/goal-binary/report.md), and the wall verdict belongs to the attempt-failure path
+    // (classifyPoolFailure), not to pool scheduling.
 
     if (wireModel?.trim()) {
       // Entitlement blocks scheduling only when every signed-in account is KNOWN not to serve the

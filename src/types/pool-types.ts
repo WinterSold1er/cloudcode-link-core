@@ -1,6 +1,36 @@
 // Domain types and models for the Antigravity Multi-Account Pool & Sequential Drain.
 
+import { describeAccountBlock, type AccountBlockKind } from '../upstream-errors.ts'
+
 export type ModelFamily = 'google' | 'anthropic' | 'openai' | 'unknown'
+
+/**
+ * Account-level upstream block recorded when Google answers 403 with an account verdict
+ * (ErrorInfo.reason `VALIDATION_REQUIRED` or `TOS_VIOLATION`). This is NOT an auth failure:
+ * the credential is fine and re-authenticating does not fix it. The account stays unschedulable
+ * until the user verifies / appeals in a browser, OR a live probe proves the block lifted
+ * (a successful generation or a 200 from `retrieveUserQuotaSummary`). Optional field: legacy
+ * `pool.json` files without it load unchanged.
+ */
+export interface AccountIssue {
+  kind: AccountBlockKind
+  /** Human-readable upstream message, when the body carried one. */
+  message?: string
+  /** Verification / appeal URL carried by the upstream error, when it carried one. */
+  url?: string
+  /** Wall-clock ms when the block was last observed. Re-observed on every probe that sees it. */
+  detectedAt: number
+}
+
+/** Flat, exposure-ready view of one account-level block (for `/status`, `/pool`, logs). */
+export interface AccountIssueSummary {
+  accountId: string
+  email?: string
+  kind: AccountBlockKind
+  message?: string
+  url?: string
+  detectedAt?: number
+}
 
 /** Map a model slug to its backend quota counter family. */
 export function modelFamilyOf(modelId?: string): ModelFamily {
@@ -108,9 +138,16 @@ export interface ManagedAccount {
   modelCooldowns?: Record<string, FamilyCooldownState>
   /** Cached real-time quota statistics per model ID. */
   modelQuotas?: Record<string, FamilyQuotaInfo>
+  /**
+   * Account-level upstream block (CSPA verification wall / ToS violation). OBSERVABILITY ONLY:
+   * it does not gate scheduling, because the AICode generation channel still serves these
+   * accounts (ops/diag/goal-binary/report.md). Surfaced via getAccountHealth/getAccountIssues;
+   * cleared by a real success or a 200 quota-summary probe, never by a valid token alone.
+   */
+  accountIssue?: AccountIssue
 }
 
-export type AccountHealthStatus = 'healthy' | 'cooldown' | 'auth_required' | 'disabled'
+export type AccountHealthStatus = 'healthy' | 'cooldown' | 'auth_required' | 'blocked' | 'disabled'
 
 export interface AccountHealthInfo {
   status: AccountHealthStatus
@@ -121,7 +158,16 @@ export interface AccountHealthInfo {
 export interface FamilyStatus {
   hasAccount: boolean
   suppressed: boolean
-  reason?: 'quota_exhausted' | 'rate_limited' | 'auth_required' | 'disabled' | 'no_accounts' | string
+  // Account-level issues (verification wall / ToS violation) are deliberately NOT family reasons:
+  // those accounts stay schedulable via the AICode generation channel, so the pool must not
+  // suppress the family on their account. They surface through `getAccountIssues()` instead.
+  reason?:
+    | 'quota_exhausted'
+    | 'rate_limited'
+    | 'auth_required'
+    | 'disabled'
+    | 'no_accounts'
+    | string
   resetInMs: number | null
   /**
    * Absolute wall-clock ms when the pool is expected to reset (earliest active cooldown/reset
@@ -134,6 +180,10 @@ export interface FamilyStatus {
 
 /**
  * Whether the background quota poller should touch this account at all.
+ *
+ * NOTE: an account with `accountIssue` is deliberately STILL polled: polling is the recovery
+ * probe. When the user completes Google verification, the next quota-summary 200 clears the
+ * block; permanently switching a blocked account off would hide that recovery.
  */
 export function shouldPollAccount(account: ManagedAccount): boolean {
   if (!account.enabled) return false
@@ -145,6 +195,9 @@ export function shouldPollAccount(account: ManagedAccount): boolean {
 export function getAccountHealth(account: ManagedAccount, family: ModelFamily = 'google'): AccountHealthInfo {
   if (!account.enabled) return { status: 'disabled', message: 'Account disabled' }
   if (account.authRequired) return { status: 'auth_required', message: account.authError || 'Authentication required' }
+  if (account.accountIssue) {
+    return { status: 'blocked', message: describeAccountBlock(account.accountIssue) }
+  }
   const cd = account.cooldowns[family]
   if (cd && cd.cooldownUntil > Date.now()) {
     return {

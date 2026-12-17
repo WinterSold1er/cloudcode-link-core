@@ -2,6 +2,7 @@
 
 import type { ContentBlock, StreamChunk, FinishReason } from '../types/protocol.ts'
 import {
+  GeminiAppError,
   RobinStreamingState,
   type ProcessQueryResponse,
 } from './types.ts'
@@ -220,12 +221,16 @@ export async function* mapRobinResponsesToChunks(
     const end = closeCurrentBlock()
     if (end) yield end
     notifyFirstEmit()
+    // Transport-level GeminiAppErrors (HTTP status, gRPC trailers such as status 9 ToS walls)
+    // carry their own classification; keep the original code so the caller's account-rotation
+    // logic can act on it. Only foreign exceptions degrade to ROBIN_MAPPING_EXCEPTION.
+    const failureCode = err instanceof GeminiAppError ? err.code : 'ROBIN_MAPPING_EXCEPTION'
     yield {
       type: 'finish',
       reason: {
         kind: 'error',
         failure: {
-          code: 'ROBIN_MAPPING_EXCEPTION',
+          code: failureCode,
           message: err instanceof Error ? err.message : String(err),
         },
       },

@@ -12,7 +12,20 @@ import {
   type GeminiAppPoolSummary,
 } from './types.ts'
 
-const DEFAULT_POOL_PATH = path.join(os.homedir(), '.dsh', 'gemini-app', 'pool.json')
+/**
+ * Resolve the default pool file location at CONSTRUCTION time (not module load), so tests and
+ * embedders that redirect the DSH home via `DSH_HOME` / `DSH_STATE_DIR` (or point straight at a
+ * file with `DSH_GEMINI_APP_POOL_PATH`) get an isolated pool instead of the operator's real
+ * `~/.dsh/gemini-app/pool.json`. Precedence: explicit env file override -> DSH_HOME ->
+ * DSH_STATE_DIR -> `~/.dsh` (the historical default).
+ */
+function resolveDefaultPoolPath(): string {
+  const override = process.env.DSH_GEMINI_APP_POOL_PATH?.trim()
+  if (override) return override
+  const home = process.env.DSH_HOME ?? process.env.DSH_STATE_DIR ?? path.join(os.homedir(), '.dsh')
+  return path.join(home, 'gemini-app', 'pool.json')
+}
+
 const TOKEN_REFRESH_BUFFER_MS = 60_000
 const BASE_COOLDOWN_MS = 60_000
 const MAX_COOLDOWN_MS = 30 * 60_000
@@ -25,14 +38,39 @@ export interface AddGeminiAppAccountInput {
   expiresAt?: number
 }
 
+/**
+ * Construction-time options for {@link GeminiAppPoolManager}.
+ */
+export interface GeminiAppPoolManagerOptions {
+  /**
+   * On-demand credential refresh hook. Invoked (single-flight: never more than one concurrent
+   * run) when a pool cannot serve any request because every candidate account's credentials
+   * are unusable (expired/missing accessToken with no masterToken). Implementations typically
+   * re-login or re-exchange tokens via an external helper.
+   *
+   * Contract: return true when credentials were refreshed. The manager then reloads the pool
+   * file best-effort and reports whether any account became usable. A false return or a thrown
+   * error both mean "not refreshed" — {@link GeminiAppPoolManager.refreshCredentials} never
+   * throws.
+   */
+  refreshCredentials?: () => Promise<boolean>
+}
+
 export class GeminiAppPoolManager {
   private readonly poolPath: string
   private readonly fetchFn: typeof fetch
+  private readonly refreshCredentialsHook?: () => Promise<boolean>
+  private credentialRefreshInFlight: Promise<boolean> | null = null
   private state: GeminiAppPoolState
 
-  constructor(poolPath: string = DEFAULT_POOL_PATH, fetchFn: typeof fetch = fetch) {
+  constructor(
+    poolPath: string = resolveDefaultPoolPath(),
+    fetchFn: typeof fetch = fetch,
+    options: GeminiAppPoolManagerOptions = {},
+  ) {
     this.poolPath = poolPath
     this.fetchFn = fetchFn
+    this.refreshCredentialsHook = options.refreshCredentials
     this.state = this.load()
   }
 
@@ -147,19 +185,104 @@ export class GeminiAppPoolManager {
     return this.state.accounts.map((a) => ({ ...a }))
   }
 
+  /**
+   * Whether an account can actually serve a request right now, judged by credentials only.
+   *
+   * A persisted `ready` status is not enough: an accessToken that is expired or missing with no
+   * masterToken behind it can never produce a valid call (mock/placeholder accounts used to
+   * inflate the "3/3 ready" summary). An expired accessToken WITH a masterToken is still usable
+   * because {@link ensureValidToken} refreshes it silently.
+   */
+  hasUsableCredential(
+    account: Pick<GeminiAppAccount, 'accessToken' | 'masterToken' | 'expiresAt'>,
+    now: number = Date.now(),
+  ): boolean {
+    const hasLiveToken =
+      Boolean(account.accessToken) &&
+      (account.expiresAt === undefined || account.expiresAt > now)
+    if (hasLiveToken) return true
+    // Expired or missing accessToken: only usable when a silent GMS refresh is possible.
+    return Boolean(account.masterToken)
+  }
+
+  /**
+   * On-demand credential refresh for the "no account can serve a request" state.
+   *
+   * Contract (mirrors the client's POOL_UNAVAILABLE recovery path):
+   *  - no hook configured -> false;
+   *  - single-flight: concurrent callers share one in-flight run, so the hook fires at most
+   *    once per refresh cycle and no unhandled rejection can escape (the shared promise only
+   *    ever resolves);
+   *  - hook returns false or throws -> false (the error is contained here, never rethrown);
+   *  - hook returns true -> best-effort reload of the pool file; a read failure keeps the
+   *    current in-memory state intact (external refreshers may have updated this very manager
+   *    through the HTTP route already); then true iff some account is `ready` with usable
+   *    credentials, else false.
+   * Never throws.
+   */
+  public async refreshCredentials(): Promise<boolean> {
+    const hook = this.refreshCredentialsHook
+    if (!hook) return false
+
+    let inFlight = this.credentialRefreshInFlight
+    if (!inFlight) {
+      const started = this.runCredentialRefresh(hook).finally(() => {
+        this.credentialRefreshInFlight = null
+      })
+      this.credentialRefreshInFlight = started
+      inFlight = started
+    }
+    return inFlight
+  }
+
+  private async runCredentialRefresh(hook: () => Promise<boolean>): Promise<boolean> {
+    try {
+      const refreshed = await hook()
+      if (refreshed !== true) return false
+      // Best-effort reload: an external refresher may have rewritten the pool file directly.
+      // Any read/parse failure must NOT clobber the in-memory state (the HTTP route may have
+      // already updated this very manager via addAccount), so failures keep the current state.
+      try {
+        this.state = this.load()
+      } catch {
+        // keep current in-memory state (see comment above)
+      }
+      const now = Date.now()
+      return this.state.accounts.some(
+        (a) => a.status === 'ready' && this.hasUsableCredential(a, now),
+      )
+    } catch {
+      // Hook failure is contained: report "not refreshed" instead of throwing.
+      return false
+    }
+  }
+
   getSummary(now: number = Date.now()): GeminiAppPoolSummary {
     const accounts = this.listAccounts(now)
-    const summaries: GeminiAppAccountSummary[] = accounts.map((a) => ({
-      id: a.id,
-      email: a.email,
-      status: a.status,
-      hasMasterToken: Boolean(a.masterToken),
-      ...(a.expiresAt !== undefined ? { expiresAt: a.expiresAt } : {}),
-      ...(a.cooldownUntil !== undefined ? { cooldownUntil: a.cooldownUntil } : {}),
-      ...(a.lastUsedAt !== undefined ? { lastUsedAt: a.lastUsedAt } : {}),
-      errorCount: a.errorCount,
-      ...(a.lastError !== undefined ? { lastError: a.lastError } : {}),
-    }))
+    const summaries: GeminiAppAccountSummary[] = accounts.map((a) => {
+      const usable = this.hasUsableCredential(a, now)
+      // A stored `ready` account without usable credentials must not be counted or presented as
+      // ready — surface it as auth_required with the reason instead (display-only, no pool write).
+      const effectiveStatus: GeminiAppAccount['status'] =
+        a.status === 'ready' && !usable ? 'auth_required' : a.status
+      const credentialIssue =
+        a.status === 'ready' && !usable
+          ? a.lastError ??
+            'Access token expired or missing and no masterToken is available for silent refresh'
+          : undefined
+      return {
+        id: a.id,
+        email: a.email,
+        status: effectiveStatus,
+        hasMasterToken: Boolean(a.masterToken),
+        ...(a.expiresAt !== undefined ? { expiresAt: a.expiresAt } : {}),
+        ...(a.cooldownUntil !== undefined ? { cooldownUntil: a.cooldownUntil } : {}),
+        ...(a.lastUsedAt !== undefined ? { lastUsedAt: a.lastUsedAt } : {}),
+        errorCount: a.errorCount,
+        ...(a.lastError !== undefined ? { lastError: a.lastError } : {}),
+        ...(credentialIssue !== undefined ? { credentialIssue } : {}),
+      }
+    })
     return {
       total: summaries.length,
       ready: summaries.filter((a) => a.status === 'ready').length,
@@ -167,12 +290,29 @@ export class GeminiAppPoolManager {
     }
   }
 
-  selectAccount(now: number = Date.now()): GeminiAppAccount | null {
+  /**
+   * Pick a schedulable account least-recently-used first, skipping accounts in cooldown,
+   * accounts without usable credentials, and any id in `excludeIds` (callers rotating past
+   * accounts that already failed in the current request).
+   */
+  selectAccount(
+    now: number = Date.now(),
+    excludeIds?: ReadonlySet<string> | readonly string[],
+  ): GeminiAppAccount | null {
     if (this.recoverExpiredCooldowns(now)) {
       this.save()
     }
+    const excluded =
+      excludeIds instanceof Set
+        ? excludeIds
+        : new Set<string>(excludeIds ?? [])
     const ready = this.state.accounts
-      .filter((a) => a.status === 'ready')
+      .filter(
+        (a) =>
+          a.status === 'ready' &&
+          !excluded.has(a.id) &&
+          this.hasUsableCredential(a, now),
+      )
       .sort((a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0))
 
     const chosen = ready[0]

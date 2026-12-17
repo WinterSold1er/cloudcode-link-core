@@ -26,6 +26,34 @@ import type { GeminiAppPoolManager } from './pool.ts'
 
 export { GeminiAppError } from './types.ts'
 
+/** Chunk types that count as "content has been emitted" for rotation decisions. */
+const CONTENT_CHUNK_TYPES = new Set([
+  'content-block-start',
+  'content-block-delta',
+  'text-delta',
+  'reasoning-delta',
+  'block-start',
+])
+
+type PreContentFailureKind = 'rate_limit' | 'auth' | 'terms' | 'generic'
+
+/**
+ * Classify a pre-content failure so pool rotation knows how to quarantine the failing account:
+ *  - rate_limit: transient quota pressure → short cooldown, move on
+ *  - auth: credential rejected → one silent refresh attempt, then auth_required
+ *  - terms: Google policy gate on an otherwise-valid credential (gRPC 9 FAILED_PRECONDITION,
+ *    "please accept our terms of service") → auth_required until a human accepts the ToS
+ *  - generic: any other pre-content failure → short cooldown, keep rotating
+ */
+function classifyPreContentFailure(code: string, message: string): PreContentFailureKind {
+  if (code === 'RATE_LIMIT' || code === 'RESOURCE_EXHAUSTED') return 'rate_limit'
+  if (code === 'AUTH_REQUIRED' || code === 'AUTH_ERROR' || code === 'UNAUTHENTICATED') {
+    return 'auth'
+  }
+  if (code === 'FAILED_PRECONDITION' || /terms of service/i.test(message)) return 'terms'
+  return 'generic'
+}
+
 export interface GeminiAppTransportResult {
   frames: AsyncIterable<Uint8Array>
   getTrailers?: () => Record<string, string | number | undefined>
@@ -146,6 +174,10 @@ export async function defaultHttp2Transport(
         if (statusCode === 16) code = 'UNAUTHENTICATED'
         else if (statusCode === 8) code = 'RESOURCE_EXHAUSTED'
         else if (statusCode === 4) code = 'DEADLINE_EXCEEDED'
+        // gRPC 9 FAILED_PRECONDITION is how Robin rejects accounts that have not accepted the
+        // Gemini App terms of service; keep it distinct so rotation can mark it auth_required.
+        else if (statusCode === 9) code = 'FAILED_PRECONDITION'
+        else if (statusCode === 7) code = 'PERMISSION_DENIED'
         streamError = new GeminiAppError(
           `gRPC error (status ${statusCode}): ${grpcMessage || 'unknown error'}`,
           code,
@@ -297,6 +329,43 @@ export class GeminiAppClient {
   }
 
   /**
+   * True when at least one pooled account has no live accessToken (expired or missing).
+   * This is the credential-unusable signal that justifies the one-shot on-demand refresh:
+   * even an account holding a masterToken counts as unusable once its accessToken is expired,
+   * because its silent-refresh path (ensureValidToken -> GMS exchange) is exactly the path
+   * that has proven unreliable. Accounts merely cooling down still hold live tokens, so a
+   * cooldown-only pool never triggers the hook — those accounts recover on their own.
+   * Inspects only listAccounts(), which every pool implementation (including test doubles)
+   * provides.
+   */
+  private poolHasUnusableCredentialAccount(): boolean {
+    const pool = this.pool
+    if (!pool) return false
+    const now = Date.now()
+    return pool.listAccounts().some((a) => {
+      const live = Boolean(a.accessToken) && (a.expiresAt === undefined || a.expiresAt > now)
+      return !live
+    })
+  }
+
+  /**
+   * Invoke the pool's on-demand credential refresh hook once. Tolerates pools/mocks without
+   * the method, and contains any error as "not refreshed" so the request path never breaks.
+   */
+  private async tryRefreshPoolCredentials(): Promise<boolean> {
+    const pool = this.pool
+    if (!pool) return false
+    const refreshCredentials = pool.refreshCredentials
+    if (typeof refreshCredentials !== 'function') return false
+    try {
+      return await refreshCredentials.call(pool)
+    } catch {
+      // A failing refresh must not break the request: report it as "not refreshed".
+      return false
+    }
+  }
+
+  /**
    * Primary streaming method: executes ProcessQuery gRPC call and streams StreamChunks.
    */
   async *streamProcessQuery(
@@ -309,126 +378,250 @@ export class GeminiAppClient {
     const grpcPayload = this.buildGrpcPayload(request)
 
     if (this.pool && this.pool.listAccounts().length > 0) {
-      const totalAccounts = this.pool.listAccounts().length
-      const triedIds = new Set<string>()
-      let lastFailure: { code: string; message: string } | null = null
+      // Rotation runs in at most two passes: the initial one, plus a single re-run after a
+      // successful on-demand credential refresh. The refresh is only attempted when a pass
+      // never reached the transport and the pool state is credential-related (no account
+      // holds a live accessToken, or ensureValidToken itself failed) — a cooldown-only pool
+      // never triggers it — and the two-pass bound makes an infinite loop impossible.
+      let poolRefreshed = false
+      for (let pass = 0; pass < 2; pass++) {
+        const totalAccounts = this.pool.listAccounts().length
+        const triedIds = new Set<string>()
+        let lastFailure: { code: string; message: string } | null = null
+        let attempts = 0
+        // Whether this pass ever reached the transport for any account (i.e. some account
+        // passed ensureValidToken). A pass that ends without a transport attempt failed
+        // strictly before the network: either nothing was selectable (expired/missing
+        // credentials, or everything cooling down) or ensureValidToken itself threw for
+        // every selected account — both are credential-recovery situations the one-shot
+        // refresh may address.
+        let transportAttempted = false
 
-      while (triedIds.size < totalAccounts) {
-        const selected = this.pool.selectAccount()
-        if (!selected || triedIds.has(selected.id)) {
-          break
-        }
-        triedIds.add(selected.id)
+        // Rotation budget is bounded by the pool size. selectAccount always hands back the
+        // least-recently-used *unattempted, credential-usable* ready account (or null), so a
+        // failing account can never stall the loop or get re-selected.
+        while (attempts < totalAccounts) {
+          const selected = this.pool.selectAccount(Date.now(), triedIds)
+          if (!selected) break
+          triedIds.add(selected.id)
+          attempts++
 
-        let account: GeminiAppAccount
-        try {
-          account = await this.pool.ensureValidToken(selected)
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          const code = err instanceof GeminiAppError ? err.code : 'AUTH_REQUIRED'
-          if (code === 'AUTH_REQUIRED') {
-            this.pool.markAuthRequired(selected.id, message)
-          } else {
-            this.pool.markCooldown(selected.id, message)
-          }
-          lastFailure = { code, message }
-          continue
-        }
-
-        let refreshedOnce = false
-        while (true) {
-          let hasEmittedContent = false
-          let retrySameAccount = false
-          let switchNextAccount = false
-
-          for await (const chunk of this.executeWithToken(
-            account.accessToken,
-            endpoint,
-            grpcPayload,
-            signal,
-            onFirstEmit,
-            onFullText,
-          )) {
-            if (chunk.type === 'content-block-start' || chunk.type === 'content-block-delta') {
-              hasEmittedContent = true
-              yield chunk
-              continue
+          let account: GeminiAppAccount
+          try {
+            account = await this.pool.ensureValidToken(selected)
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            const code = err instanceof GeminiAppError ? err.code : 'AUTH_REQUIRED'
+            const kind = classifyPreContentFailure(code, message)
+            if (kind === 'auth' || kind === 'terms') {
+              this.pool.markAuthRequired(selected.id, message)
+            } else {
+              this.pool.markCooldown(selected.id, message)
             }
-
-            if (chunk.type === 'finish') {
-              const reason = (chunk as {
-                reason?: { kind?: string; failure?: { message?: string; code?: string } }
-              }).reason
-              if (reason?.kind === 'stop') {
-                this.pool.markSuccess(account.id)
-                yield chunk
-                return
-              }
-              if (reason?.kind === 'aborted') {
-                yield chunk
-                return
-              }
-              if (reason?.kind === 'error') {
-                const code = reason.failure?.code || 'UNKNOWN_ERROR'
-                const message = reason.failure?.message || 'Gemini App request failed'
-
-                if (!hasEmittedContent && code === 'RATE_LIMIT') {
-                  this.pool.markCooldown(account.id, message)
-                  lastFailure = { code, message }
-                  switchNextAccount = true
-                  break
-                }
-
-                if (!hasEmittedContent && code === 'AUTH_REQUIRED') {
-                  if (!refreshedOnce && account.masterToken) {
-                    refreshedOnce = true
-                    try {
-                      account = await this.pool.forceRefreshAccount(account.id)
-                      retrySameAccount = true
-                      break
-                    } catch (refreshErr) {
-                      const refreshMsg =
-                        refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-                      lastFailure = { code: 'AUTH_REQUIRED', message: refreshMsg }
-                      switchNextAccount = true
-                      break
-                    }
-                  }
-                  this.pool.markAuthRequired(account.id, message)
-                  lastFailure = { code, message }
-                  switchNextAccount = true
-                  break
-                }
-
-                yield chunk
-                return
-              }
-            }
-
-            yield chunk
-          }
-
-          if (retrySameAccount) {
+            lastFailure = { code, message }
             continue
           }
-          if (switchNextAccount) {
-            break
-          }
-          return
-        }
-      }
 
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: lastFailure ?? {
-            code: 'RATE_LIMIT',
-            message: 'All Gemini App pool accounts are unavailable (cooldown or auth_required).',
+          let refreshedOnce = false
+          let keepStreaming = true
+          while (keepStreaming) {
+            let hasEmittedContent = false
+            let retrySameAccount = false
+            let switchNextAccount = false
+            let terminalChunk: StreamChunk | null = null
+            let terminalKind: 'stop' | 'aborted' | 'error' | null = null
+            let terminalFailure: { code: string; message: string } | null = null
+
+            // Any account that passed ensureValidToken counts as one transport attempt from
+            // here on, even if the transport call itself fails immediately.
+            transportAttempted = true
+            try {
+              for await (const chunk of this.executeWithToken(
+                account.accessToken,
+                endpoint,
+                grpcPayload,
+                signal,
+                onFirstEmit,
+                onFullText,
+              )) {
+                if (chunk.type === 'finish') {
+                  const reason = (chunk as {
+                    reason?: { kind?: string; failure?: { message?: string; code?: string } }
+                  }).reason
+                  if (reason?.kind === 'stop') {
+                    terminalKind = 'stop'
+                    terminalChunk = chunk
+                    break
+                  }
+                  if (reason?.kind === 'aborted') {
+                    terminalKind = 'aborted'
+                    terminalChunk = chunk
+                    break
+                  }
+                  if (reason?.kind === 'error') {
+                    terminalKind = 'error'
+                    terminalChunk = chunk
+                    terminalFailure = {
+                      code: reason.failure?.code || 'UNKNOWN_ERROR',
+                      message: reason.failure?.message || 'Gemini App request failed',
+                    }
+                    break
+                  }
+                  // Unrecognized finish reason: pass it through and let the stream end.
+                  yield chunk
+                  continue
+                }
+
+                if (CONTENT_CHUNK_TYPES.has(chunk.type)) {
+                  hasEmittedContent = true
+                }
+                yield chunk
+              }
+            } catch (err) {
+              // Exceptions escaping the mapping pipeline (transport frame generator throws,
+              // decode failures) are handled exactly like an error finish: classify and rotate.
+              if (signal?.aborted || (err instanceof GeminiAppError && err.code === 'ABORTED')) {
+                yield {
+                  type: 'finish',
+                  reason: {
+                    kind: 'aborted',
+                    failure: {
+                      message:
+                        err instanceof Error ? err.message : 'Gemini App request was aborted',
+                      code: 'ABORTED',
+                    },
+                  },
+                }
+                return
+              }
+              terminalKind = 'error'
+              terminalFailure = {
+                code: err instanceof GeminiAppError ? err.code : 'STREAM_EXCEPTION',
+                message: err instanceof Error ? err.message : String(err),
+              }
+            }
+
+            if (terminalKind === 'stop') {
+              this.pool.markSuccess(account.id)
+              if (terminalChunk) yield terminalChunk
+              return
+            }
+            if (terminalKind === 'aborted') {
+              if (terminalChunk) yield terminalChunk
+              return
+            }
+            if (terminalKind === 'error' && terminalFailure) {
+              const { code, message } = terminalFailure
+
+              // Once content reached the caller we cannot silently retry on another account;
+              // surface the error finish as-is. When the exception escaped the mapping pipeline
+              // there is no mapped finish chunk (terminalChunk stays null): synthesize an error
+              // finish from terminalFailure so the caller never sees a silently truncated stream.
+              if (hasEmittedContent) {
+                if (terminalChunk) {
+                  yield terminalChunk
+                } else if (terminalFailure) {
+                  yield {
+                    type: 'finish',
+                    reason: {
+                      kind: 'error',
+                      failure: {
+                        message: terminalFailure.message,
+                        code: terminalFailure.code,
+                      },
+                    },
+                  }
+                }
+                return
+              }
+
+              const kind = classifyPreContentFailure(code, message)
+
+              if (kind === 'auth' && !refreshedOnce && account.masterToken) {
+                refreshedOnce = true
+                try {
+                  account = await this.pool.forceRefreshAccount(account.id)
+                  retrySameAccount = true
+                } catch (refreshErr) {
+                  const refreshMsg =
+                    refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                  lastFailure = { code: 'AUTH_REQUIRED', message: refreshMsg }
+                  switchNextAccount = true
+                }
+              } else if (kind === 'rate_limit') {
+                this.pool.markCooldown(account.id, message)
+                lastFailure = { code, message }
+                switchNextAccount = true
+              } else if (kind === 'terms') {
+                // Credential is valid but Google gates the account (e.g. unaccepted Gemini App
+                // terms of service, gRPC 9). A short cooldown would just walk back into the same
+                // wall, so quarantine as auth_required until a human acts.
+                this.pool.markAuthRequired(
+                  account.id,
+                  `Account blocked by Google policy; accept the Gemini App terms of service to re-enable it: ${message}`,
+                )
+                lastFailure = { code, message }
+                switchNextAccount = true
+              } else if (kind === 'auth') {
+                this.pool.markAuthRequired(account.id, message)
+                lastFailure = { code, message }
+                switchNextAccount = true
+              } else {
+                // Any other pre-content failure (connection error, mapping exception, unknown
+                // code): cool the account down briefly so the remaining accounts get their turn.
+                this.pool.markCooldown(account.id, message)
+                lastFailure = { code, message }
+                switchNextAccount = true
+              }
+            }
+
+            if (retrySameAccount) {
+              continue
+            }
+            if (switchNextAccount) {
+              break
+            }
+            // Stream ended without a terminal chunk; nothing further to do for this account.
+            return
+          }
+        }
+
+        // This pass never reached the transport. The one-shot on-demand credential refresh is
+        // allowed only in these pre-network states:
+        //  - every candidate account lacks a live accessToken (expired/missing, even with a
+        //    masterToken behind it) -> poolHasUnusableCredentialAccount();
+        //  - or ensureValidToken failed for the selected accounts (lastFailure set, e.g. the
+        //    silent GMS masterToken exchange was rejected with AUTH_REQUIRED).
+        // A cooldown-only pool (live credentials, nothing selected, no failure) never triggers
+        // the hook: those accounts recover on their own. Failures that already reached the
+        // transport keep their lastFailure semantics and never trigger the refresh. On success
+        // the whole rotation restarts once against the refreshed pool (fresh triedIds,
+        // attempts, transportAttempted and budget, cleared lastFailure). poolRefreshed
+        // guarantees the hook is invoked at most once, so this cannot loop.
+        if (
+          !transportAttempted &&
+          !poolRefreshed &&
+          (this.poolHasUnusableCredentialAccount() || lastFailure !== null)
+        ) {
+          poolRefreshed = true
+          if (await this.tryRefreshPoolCredentials()) {
+            continue
+          }
+        }
+
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: lastFailure ?? {
+              code: 'POOL_UNAVAILABLE',
+              message:
+                'All Gemini App pool accounts are unavailable (cooldown, auth_required, or missing usable credentials).',
+            },
           },
-        },
+        }
+        return
       }
-      return
     }
 
     const token = await resolveGeminiAppToken(this.config)

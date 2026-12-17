@@ -123,6 +123,11 @@ export interface GeminiAppPoolState {
 export interface GeminiAppAccountSummary {
   id: string
   email: string
+  /**
+   * Effective status as shown to callers. A persisted `ready` account whose credentials are
+   * unusable (expired/missing accessToken and no masterToken to silently refresh) is reported as
+   * `auth_required` here even though the stored status is still `ready`; see `credentialIssue`.
+   */
   status: GeminiAppAccountStatus
   hasMasterToken: boolean
   expiresAt?: number
@@ -130,6 +135,8 @@ export interface GeminiAppAccountSummary {
   lastUsedAt?: number
   errorCount: number
   lastError?: string
+  /** Why an otherwise-`ready` account was excluded from the usable set (optional, display-only). */
+  credentialIssue?: string
 }
 
 export interface GeminiAppPoolSummary {

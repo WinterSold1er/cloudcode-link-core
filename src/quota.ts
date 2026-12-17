@@ -27,6 +27,7 @@ import {
   resolveClientPlatform,
 } from './net.ts'
 import { ensureProject, getProjectResolution, stableProjectId, type ProjectResolution } from './client.ts'
+import { parseUpstreamError } from './upstream-errors.ts'
 
 export { AGY_CLI_CHANGELIST, agyCliVersion, agyUserAgent, buildAgyCliUserAgent, resolveClientPlatform } from './net.ts'
 
@@ -778,11 +779,38 @@ export class QuotaService {
         }, proxyUrl)
         if (res.ok) {
           this.rememberEndpoint(context.accountKey, endpoint)
+          // A 200 from retrieveUserQuotaSummary is REAL evidence the account is usable and is the
+          // only query-side signal allowed to lift an account-level block: loadCodeAssist and
+          // fetchAvailableModels answer 200 even under the VALIDATION_REQUIRED wall (2026-12-15
+          // diagnosis, ops/diag/goal-live/report.md §1.1), so they must never clear it.
+          if (context.accountKey) {
+            const account = this.pool.getAccount(context.accountKey)
+            if (account?.accountIssue) this.pool.clearAccountBlocked(account.id)
+          }
           this.lastQuotaEndpointErrors = endpointErrors
           return (await res.json()) as QuotaSummaryResponse
         }
-        endpointErrors.push(`${endpoint} returned ${res.status}`)
-        void res.body?.cancel().catch(() => {})
+        // Read the body before classifying: the account verdict (ErrorInfo.reason +
+        // validation/appeal URL) lives there, and dropping it is what made the wall look like a
+        // generic "endpoint returned 403". Only the reason is recorded — never the body, and
+        // never token material.
+        let bodyText = ''
+        try {
+          bodyText = await res.text()
+        } catch {
+          void res.body?.cancel().catch(() => {})
+        }
+        const parsed = parseUpstreamError(bodyText)
+        endpointErrors.push(
+          parsed.reason ? `${endpoint} returned ${res.status} (${parsed.reason})` : `${endpoint} returned ${res.status}`,
+        )
+        if (res.status === 403 && parsed.accountBlock && context.accountKey) {
+          this.pool.markAccountBlocked(context.accountKey, {
+            kind: parsed.accountBlock.kind,
+            ...(parsed.accountBlock.message ? { message: parsed.accountBlock.message } : {}),
+            ...(parsed.accountBlock.url ? { url: parsed.accountBlock.url } : {}),
+          })
+        }
         if (res.status === 401 || res.status === 403) {
           break
         }
